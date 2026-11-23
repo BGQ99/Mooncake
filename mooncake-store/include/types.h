@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -18,10 +19,16 @@
 #include "ylt/struct_json/json_writer.h"
 #include "ylt/struct_pack.hpp"
 
-#ifdef STORE_USE_ETCD
-#include "libetcd_wrapper.h"
-#endif
 namespace mooncake {
+
+enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
+
+// Candidates are consecutive groups of candidate_size keys in caller order.
+// None preserves the lease-free existence probe and ignores candidate_size.
+struct GrantLeasePolicy {
+    ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
+    uint64_t candidate_size{1};
+};
 
 // Constants
 static constexpr uint64_t WRONG_VERSION = 0;
@@ -88,13 +95,22 @@ static constexpr uint64_t DEFAULT_DEFAULT_KV_LEASE_TTL =
     10000;  // in milliseconds
 static constexpr uint64_t DEFAULT_KV_SOFT_PIN_TTL_MS =
     30 * 60 * 1000;  // 30 minutes
+static constexpr uint64_t DEFAULT_MAX_KV_SOFT_PIN_TTL_MS =
+    7 * 24 * 60 * 60 * 1000;  // 7 days
 static constexpr bool DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS = true;
 static constexpr double DEFAULT_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
+// Per-tenant eviction watermark, as a fraction of a tenant's own effective
+// quota. Mirrors the pool-wide default above so that a tenant gets the same
+// evict-to-make-room contract the pool has; 0.0 disables the pass and restores
+// the pre-existing behaviour, where only the pool-wide watermark can trigger
+// background eviction. Inert unless enable_multi_tenants is set.
+static constexpr double DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr double DEFAULT_NOF_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr int64_t DEFAULT_MASTER_VIEW_LEASE_TTL_SEC = 3;  // in seconds, old value is 5
 static constexpr int64_t DEFAULT_CLIENT_LIVE_TTL_SEC = 10;       // in seconds
+static constexpr int64_t DEFAULT_CLIENT_SUSPICION_TTL_SEC = 20;  // in seconds
 static constexpr int64_t DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC = 10;
 
 // Metrics reporter defaults (push master storage metrics to HA backend)
@@ -123,6 +139,9 @@ constexpr const char* PUT_NO_SPACE_HELPER_STR =  // A helpful string
     " due to insufficient space. Consider lowering "
     "eviction_high_watermark_ratio or mounting more segments.";
 static constexpr uint64_t DEFAULT_PUT_START_DISCARD_TIMEOUT = 30;  // 30 seconds
+// How long RestoreFromStandbySnapshot waits for conflict-repair records to
+// become durable. 0 waits on the writer's durability future with no cap.
+static constexpr uint64_t DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS = 10000;
 static constexpr uint64_t DEFAULT_PUT_START_RELEASE_TIMEOUT =
     600;  // 10 minutes
 
@@ -193,16 +212,11 @@ using BufHandleList = std::vector<std::shared_ptr<AllocatedBuffer>>;
 using ReplicaList = std::unordered_map<uint32_t, Replica>;
 using BufferResources =
     std::map<SegmentId, std::vector<std::shared_ptr<BufferAllocatorBase>>>;
-// Mapping between c++ and go types
-#ifdef STORE_USE_ETCD
-using EtcdRevisionId = GoInt64;
-using ViewVersionId = EtcdRevisionId;
-using EtcdLeaseId = GoInt64;
-#else
+// Keep store-facing IDs independent from the generated Go C ABI header.
+// EtcdHelper performs the conversion to GoInt64 at the wrapper boundary.
 using EtcdRevisionId = int64_t;
-using ViewVersionId = int64_t;
+using ViewVersionId = EtcdRevisionId;
 using EtcdLeaseId = int64_t;
-#endif
 
 using UUID = std::pair<uint64_t, uint64_t>;
 
@@ -223,10 +237,29 @@ constexpr const char* CONFIG_KEY_RDMA_DEVICES = "rdma_devices";
 constexpr const char* CONFIG_KEY_UB_NUMA_NODES = "ub_numa_nodes";
 constexpr const char* CONFIG_KEY_MASTER_SERVER_ADDR = "master_server_addr";
 constexpr const char* CONFIG_KEY_IPC_SOCKET_PATH = "ipc_socket_path";
+constexpr const char* CONFIG_KEY_ENABLE_EGM_STORE_POOL =
+    "enable_egm_store_pool";
+constexpr const char* CONFIG_KEY_EGM_NUMA_NODES = "egm_numa_nodes";
 constexpr const char* CONFIG_KEY_TENANT_ID = "tenant_id";
 constexpr const char* CONFIG_KEY_ENABLE_CLIENT_HTTP_SERVER =
     "enable_client_http_server";
 constexpr const char* CONFIG_KEY_CLIENT_HTTP_PORT = "client_http_port";
+// Master switch for best-effort SSD prefetch (SSD->DRAM promotion triggered
+// by exist probes). Off by default; when off, the exist/get paths behave
+// exactly as before.
+constexpr const char* CONFIG_KEY_ENABLE_SSD_PREFETCH = "enable_ssd_prefetch";
+// Backoff window (seconds) for best-effort SSD prefetch after DRAM is
+// saturated: while active, prefetch is skipped so eviction/offload can
+// reclaim memory instead of competing with promotion. 0 disables the backoff.
+constexpr const char* CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC =
+    "ssd_prefetch_cooldown_sec";
+// De-duplication / rate-limit TTL (seconds): the same key is prefetched at
+// most once per this period, suppressing duplicate triggers from concurrent
+// probes. 0 disables dedup.
+constexpr const char* CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC =
+    "ssd_prefetch_dedup_ttl_sec";
+constexpr const char* CONFIG_KEY_ENABLE_EMBEDDED_MASTER =
+    "enable_embedded_master";
 
 // Store client configuration defaults
 static constexpr size_t DEFAULT_GLOBAL_SEGMENT_SIZE = 1024 * 1024 * 16;  // 16MB
@@ -234,6 +267,8 @@ static constexpr size_t DEFAULT_LOCAL_BUFFER_SIZE = 1024 * 1024 * 16;    // 16MB
 constexpr const char* DEFAULT_PROTOCOL = "tcp";
 constexpr const char* DEFAULT_MASTER_SERVER_ADDR = "127.0.0.1:50051";
 static constexpr int DEFAULT_CLIENT_HTTP_PORT = 9300;
+static constexpr size_t DEFAULT_SSD_PREFETCH_COOLDOWN_SEC = 5;
+static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
 
 struct OffloadTaskItem {
     std::string tenant_id;
@@ -305,6 +340,14 @@ enum class ErrorCode : int32_t {
     // Buffer allocation errors (Range: -20 to -99)
     BUFFER_OVERFLOW = -10,  ///< Insufficient buffer space.
 
+    // Memory registration errors
+    NOF_REGISTRATION_STUCK =
+        -11,  ///< NoF DMA registration failed after partially changing backend
+              ///< state; cleanup could not be confirmed. The range stays
+              ///< quarantined (never munmap without a successful unregister).
+    NOT_REGISTERED = -12,  ///< The address is not registered with the transfer
+                           ///< engine.
+
     // Segment selection errors (Range: -100 to -199)
     SHARD_INDEX_OUT_OF_RANGE = -100,  ///< Shard index is out of bounds.
     SEGMENT_NOT_FOUND = -101,         ///< No available segments found.
@@ -357,6 +400,9 @@ enum class ErrorCode : int32_t {
     REPLICA_NOT_IN_LOCAL_MEMORY =
         -713,  ///< Replica does not reside in current node memory.
     OBJECT_REPLICA_BUSY = -714,  ///< Object replicas have non-zero refcnt.
+    PROMOTION_ALREADY_EXISTS =
+        -715,  ///< A MEMORY replica or an in-flight promotion already exists
+               ///< for the key; not an error for best-effort prefetch.
 
     // Transfer errors (Range: -800 to -899)
     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
@@ -383,13 +429,10 @@ enum class ErrorCode : int32_t {
     UNAVAILABLE_IN_CURRENT_STATUS =
         -1010,  ///< Request cannot be done in current status.
     UNAVAILABLE_IN_CURRENT_MODE =
-        -1011,  ///< Request cannot be done in current mode.
-    SLOT_NOT_OWNED =
-        -1012,  ///< The key's slot is not owned by this master (KV partition
-                ///< rebalanced); the client should re-route.
-    SLOT_MIGRATING =
-        -1013,  ///< The key's slot is owned (ring-derived) but its metadata is
-                ///< still being imported; the client should back off and retry.
+        -1011,              ///< Request cannot be done in current mode.
+    NOT_SUPPORTED = -1012,  ///< Operation is not supported in current mode.
+    SLOT_NOT_OWNED = -1013,  ///< Client must re-route to the slot owner.
+    SLOT_MIGRATING = -1014,  ///< Client must retry after slot metadata import.
 
     // FILE errors (Range: -1100 to -1199)
     FILE_NOT_FOUND = -1100,       ///< File not found.
@@ -404,6 +447,7 @@ enum class ErrorCode : int32_t {
     BUCKET_ALREADY_EXISTS = -1201,     ///< Bucket already exists.
     KEYS_EXCEED_BUCKET_LIMIT = -1202,  ///< Keys exceed bucket limit.
     KEYS_ULTRA_LIMIT = -1203,          ///< Keys ultra limit.
+    NO_AVAILABLE_DISK = -1204,  ///< No configured disk can hold the bucket.
     UNABLE_OFFLOAD = -1300,     ///< The offload functionality is not enabled
     UNABLE_OFFLOADING = -1301,  ///< Unable offloading.
 
@@ -451,17 +495,6 @@ inline std::ostream& operator<<(std::ostream& os,
     return os << toString(errorCode);
 }
 
-struct SerializationError {
-    ErrorCode code;
-    std::string message;
-
-    SerializationError(ErrorCode c, const std::string& msg)
-        : code(c), message(msg) {}
-
-    // Construct from ErrorCode
-    explicit SerializationError(ErrorCode c) : code(c), message(toString(c)) {}
-};
-
 /**
  * @brief Represents a contiguous memory region
  */
@@ -473,6 +506,37 @@ struct Slice {
 const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;
 const static uint64_t kMaxSliceSize =
     facebook::cachelib::Slab::kSize - 16;  // should be lower than limit
+
+// The entire allocation range belongs to this NUMA node. hca_names contains
+// only RDMA devices local to that node, as discovered on the storage host.
+struct SegmentLocality {
+    int32_t numa_node{-1};
+    std::vector<std::string> hca_names;
+
+    bool operator==(const SegmentLocality&) const = default;
+};
+YLT_REFL(SegmentLocality, numa_node, hca_names);
+
+// Match HCA names on the receiver; unknown locality precedes a known mismatch.
+inline int HcaAffinityTier(const SegmentLocality* locality,
+                           const std::vector<std::string>& hcas) {
+    if (hcas.empty()) return 0;
+    if (!locality || locality->numa_node < 0 || locality->hca_names.empty())
+        return 1;
+    return std::all_of(hcas.begin(), hcas.end(),
+                       [&](const auto& hca) {
+                           return std::find(locality->hca_names.begin(),
+                                            locality->hca_names.end(),
+                                            hca) != locality->hca_names.end();
+                       })
+               ? 0
+               : 2;
+}
+
+inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
+                           const std::vector<std::string>& hcas) {
+    return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
+}
 
 /**
  * @brief Represents a contiguous memory region
@@ -486,6 +550,7 @@ struct Segment {
     std::string te_endpoint{};
     std::string protocol;
     std::string host_id{};
+    struct_pack::compatible<SegmentLocality, 1> locality;
     // 物理介质标识，由 client 在 MountSegment 时从 location 参数提取并上报
     // （如 "cpu:0" / "cuda:0" / "ssd:0"）。PublishSegmentOwnerForCvm 优先用
     // 此值填充 SegmentDescriptor.medium，缺省回退 master 的
@@ -493,8 +558,10 @@ struct Segment {
     // 不同 medium，planner 按 profile.required_medium 自动过滤。
     std::string medium{};
     Segment() = default;
+    bool operator==(const Segment&) const = default;
 };
-YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id, medium);
+YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id,
+         locality, medium);
 
 /**
  * @brief Allocation strategy type for segment allocation

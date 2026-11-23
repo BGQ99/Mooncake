@@ -97,6 +97,22 @@ gathered = transfer.get_dataproto(
 
 Row selection supports `axis=0`. Tensor and ndarray batch fields, including native Mooncake tensor fields, are read by byte ranges from the stored payload. Structured object `non_tensor_batch` fields read only the selected row metadata and payload ranges. `destinations` may be combined with `rows` for fields that support caller-provided output buffers. Use `raw_destination(ptr, size, owner, pre_registered=True)` for BufferPool or otherwise pre-registered destination memory.
 
+Use `batch_slices` to select columns independently for dense two-dimensional `batch` fields. The mapping is keyed by selected batch field name; fields omitted from the mapping keep their full width. Column slices must have a step of `None` or `1`, and the same `rows` selection is applied to every selected field:
+
+```python
+subset = transfer.get_dataproto(
+    ref,
+    batch_fields=["input_ids", "hidden_states"],
+    rows=slice(128, 256),
+    batch_slices={
+        "input_ids": slice(0, 128),
+        "hidden_states": slice(32, 96),
+    },
+)
+```
+
+When supported by the backend, the selected rows and columns are assembled with one batched ranged read. If the request exceeds the ranged-read limits or that path is unavailable, Mooncake falls back to regular materialization without changing the result.
+
 The result is a plain dictionary when `data_cls` is omitted:
 
 ```python
@@ -118,9 +134,11 @@ Tensor fields are stored through the best available Mooncake path:
 3. If a tensor-native path is unavailable, Mooncake falls back to a serialized tensor payload.
 4. Scalar tensors use a correctness fallback until the native tensor codec preserves zero-dimensional shape.
 
-Numeric numpy arrays are stored as structured ndarray members. Contiguous arrays can be passed through without copying; non-contiguous arrays are made contiguous before storage. Row slices are materialized through structured range reads when the backend supports them.
+Numeric numpy arrays are stored as structured ndarray members. Non-tensor ndarray PUTs are staged and copied before being written to Mooncake; non-contiguous arrays are made contiguous as part of that staging path. Row slices are materialized through structured range reads when the backend supports them, and `destinations` can still be used on GET to materialize selected fields into caller-provided buffers.
 
 `non_tensor_batch` object arrays are structured-encoded according to their contents. Numeric scalar object arrays, ragged tensors, bytes, strings, JSON-like values, and selected media payloads have explicit codecs. These fields are serialized by design and should not be treated as zero-copy tensor data.
+
+For typed-ragged ndarray rows, Mooncake copies the rows directly into BufferPool staging memory with the native fast-copy extension and writes each chunk through `batch_put_from`. If the extension or BufferPool path is unavailable, the implementation transparently falls back to the regular copy path. This optimization does not change the stored format or require caller configuration.
 
 ## Materializing into caller buffers
 
@@ -162,6 +180,8 @@ transfer.put_structured_object(payload, policy=policy)
 ```
 
 `copy_mode="zero_copy"` requires tensor payloads to be provided as `tensor_object_buffer`; plain torch tensors are rejected because they do not expose a registered tensor-object buffer.
+
+Typed-ragged and other non-tensor structured payloads do not support `copy_mode="zero_copy"`. Use `auto` to enable BufferPool staging and the native fast-copy path when available, or `copy` to force the regular `store.put` path.
 
 ## Cleanup
 

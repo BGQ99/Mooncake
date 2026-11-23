@@ -26,6 +26,8 @@
 #include <numeric>
 #include <stdexcept>
 #include <chrono>
+#include <limits>
+#include <random>
 
 #include "tent/common/utils/os.h"
 #include "tent/common/utils/random.h"
@@ -38,6 +40,10 @@
 
 #ifdef USE_HIP
 #include <hip/hip_runtime.h>
+#endif
+
+#ifdef USE_MLU
+#include <cnrt.h>
 #endif
 
 #define CHECK_FAIL(call)                                        \
@@ -71,11 +77,18 @@ struct XferBenchConfig {
     static int duration;
     static int max_num_threads;
     static int start_num_threads;
+    static size_t target_offset;
+    static size_t target_range_size;
+    static std::string target_access;
+    static size_t target_window_size;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
     static double qos_link_capacity_gbps;
     static std::string qos_output_jsonl;
+    static std::string result_output_jsonl;
+    static std::string split_output_jsonl;
+    static uint64_t request_interval_us;
     static uint64_t deadline_us;
     static int deadline_tight_threads;
     static bool deadline_bw_arbitration;
@@ -85,6 +98,9 @@ struct XferBenchConfig {
     static int rpc_server_port;
     static std::string xport_type;
     static std::string backend;
+    static bool use_hugepage;
+    static size_t hugepage_size;
+    static std::string hugetlbfs_path;
     static bool notifi;
     static std::string tent_transport_hint;
     static std::string tent_intent_type;
@@ -147,6 +163,7 @@ struct XferMetricStats {
 struct XferBenchStats {
     XferMetricStats total_duration;
     XferMetricStats transfer_duration;
+    XferMetricStats instant_bandwidth;
 };
 
 class XferBenchTimer {
@@ -181,11 +198,44 @@ void printDeadlineGroupStats(const char* group, size_t block_size,
                              size_t batch_size, XferBenchStats& stats,
                              int num_threads, uint64_t deadline_us);
 
+std::vector<std::string> splitCommaSeparated(const std::string& value);
+
+uint8_t stableDataSeed(uint64_t target_addr);
+
+static inline uint64_t checkedMul(uint64_t lhs, uint64_t rhs,
+                                  const char* label) {
+    if (rhs != 0 && lhs > std::numeric_limits<uint64_t>::max() / rhs) {
+        LOG(FATAL) << label << " overflows uint64_t: " << lhs << " * " << rhs;
+    }
+    return lhs * rhs;
+}
+
+static inline uint64_t checkedAdd(uint64_t lhs, uint64_t rhs,
+                                  const char* label) {
+    if (lhs > std::numeric_limits<uint64_t>::max() - rhs) {
+        LOG(FATAL) << label << " overflows uint64_t: " << lhs << " + " << rhs;
+    }
+    return lhs + rhs;
+}
+
+static inline bool rangeContains(uint64_t offset, uint64_t bytes,
+                                 uint64_t limit) {
+    return offset <= limit && bytes <= limit - offset;
+}
+
 #if defined(USE_CUDA) || defined(USE_SUNRISE)
 static inline bool isCudaMemory(void* ptr) {
     cudaPointerAttributes attr;
     auto ret = cudaPointerGetAttributes(&attr, ptr);
     return ret == cudaSuccess && attr.type == cudaMemoryTypeDevice;
+}
+
+// cudaMemset/cudaMemcpy on another GPU's memory fail with "invalid argument"
+// unless that GPU is current, and bench threads may touch any GPU.
+static inline void useCudaDeviceOf(void* ptr) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess)
+        cudaSetDevice(attr.device);
 }
 #endif
 
@@ -197,49 +247,133 @@ static inline bool isHipMemory(void* ptr) {
 }
 #endif
 
-static inline bool isGpuMemory(void* ptr) {
-#if defined(USE_CUDA) || defined(USE_SUNRISE)
-    if (isCudaMemory(ptr)) return true;
-#endif
-#ifdef USE_HIP
-    if (isHipMemory(ptr)) return true;
-#endif
-    return false;
+#ifdef USE_MLU
+static inline bool isMluMemory(void* ptr) {
+    cnrtPointerAttributes_t attr{};
+    return cnrtPointerGetAttributes(&attr, ptr) == cnrtSuccess &&
+           attr.type == cnrtMemTypeDevice;
 }
+#endif
 
-static inline uint8_t fillData(void* addr, size_t length) {
-    uint8_t seed = (uint8_t)SimpleRandom::Get().next(256);
+#ifdef USE_MLU
+static inline void copyMluData(void* host, void* device, size_t length,
+                               bool to_device) {
+    cnrtPointerAttributes_t attr{};
+    auto err = cnrtPointerGetAttributes(&attr, device);
+    LOG_ASSERT(err == cnrtSuccess)
+        << "cnrtPointerGetAttributes failed: " << cnrtGetErrorStr(err);
+    int previous_device = 0;
+    err = cnrtGetDevice(&previous_device);
+    LOG_ASSERT(err == cnrtSuccess)
+        << "cnrtGetDevice failed: " << cnrtGetErrorStr(err);
+    err = cnrtSetDevice(attr.device);
+    LOG_ASSERT(err == cnrtSuccess)
+        << "cnrtSetDevice failed: " << cnrtGetErrorStr(err);
+    err = cnrtMemcpy(to_device ? device : host, to_device ? host : device,
+                     length, cnrtMemcpyNoDirection);
+    auto restore = cnrtSetDevice(previous_device);
+    LOG_ASSERT(err == cnrtSuccess)
+        << "cnrtMemcpy failed: " << cnrtGetErrorStr(err);
+    LOG_ASSERT(restore == cnrtSuccess)
+        << "cnrtSetDevice failed: " << cnrtGetErrorStr(restore);
+}
+#endif
+
+#ifdef USE_XPU
+// Defined in utils.cpp: tent/runtime/platform.h must stay out of this header
+// because tent/common/types.h #defines LOCAL_SEGMENT_ID, which breaks the
+// classic transfer engine headers included alongside it.
+bool isXpuMemory(void* ptr);
+void copyXpuData(void* dst, void* src, size_t length);
+#endif
+
+static inline void fillData(void* addr, size_t length, uint8_t seed) {
+#ifdef USE_XPU
+    if (isXpuMemory(addr)) {
+        std::vector<uint8_t> data(length);
+        fillData(data.data(), length, seed);
+        copyXpuData(addr, data.data(), length);
+        return;
+    }
+#endif
+#ifdef USE_MLU
+    if (isMluMemory(addr)) {
+        std::vector<uint8_t> data(length);
+        fillData(data.data(), length, seed);
+        copyMluData(data.data(), addr, length, true);
+        return;
+    }
+#endif
 #if defined(USE_CUDA)
     if (isCudaMemory(addr)) {
-        std::vector<uint8_t> ref_data(length, seed);
-        cudaMemcpy(addr, ref_data.data(), length, cudaMemcpyDefault);
-        return seed;
+        useCudaDeviceOf(addr);
+        auto err = cudaMemset(addr, seed, length);
+        LOG_ASSERT(err == cudaSuccess)
+            << "cudaMemset failed: " << cudaGetErrorString(err);
+        return;
     }
 #elif defined(USE_SUNRISE)
     if (isCudaMemory(addr)) {
-        std::vector<uint8_t> ref_data(length, seed);
-        auto err =
-            cudaMemcpy(addr, ref_data.data(), length, cudaMemcpyHostToDevice);
+        auto err = cudaMemset(addr, seed, length);
         LOG_ASSERT(err == cudaSuccess)
-            << "cudaMemcpy failed: " << cudaGetErrorString(err);
-        return seed;
+            << "cudaMemset failed: " << cudaGetErrorString(err);
+        return;
     }
 #endif
 #ifdef USE_HIP
     if (isHipMemory(addr)) {
-        std::vector<uint8_t> ref_data(length, seed);
-        hipMemcpy(addr, ref_data.data(), length, hipMemcpyDefault);
-        return seed;
+        auto err = hipMemset(addr, seed, length);
+        LOG_ASSERT(err == hipSuccess)
+            << "hipMemset failed: " << hipGetErrorString(err);
+        return;
     }
 #endif
-    memset(addr, seed, length);
+    if (XferBenchConfig::xport_type != "hp_tcp" ||
+        !XferBenchConfig::check_consistency) {
+        memset(addr, seed, length);
+        return;
+    }
+    // A constant byte pattern cannot detect reordered or duplicated slices.
+    std::mt19937 data(seed);
+    auto* bytes = static_cast<uint8_t*>(addr);
+    for (size_t i = 0; i < length; ++i) {
+        bytes[i] = static_cast<uint8_t>(data());
+    }
+}
+
+static inline uint8_t fillData(void* addr, size_t length) {
+    uint8_t seed = (uint8_t)SimpleRandom::Get().next(256);
+    fillData(addr, length, seed);
     return seed;
 }
 
 static inline void verifyData(void* addr, size_t length, uint8_t seed) {
     std::vector<uint8_t> ref_data(length, seed);
+#ifdef USE_XPU
+    if (isXpuMemory(addr)) {
+        fillData(ref_data.data(), length, seed);
+        std::vector<uint8_t> act_data(length);
+        copyXpuData(act_data.data(), addr, length);
+        if (memcmp(act_data.data(), ref_data.data(), length)) {
+            LOG(FATAL) << "Inconsistent data detected";
+        }
+        return;
+    }
+#endif
+#ifdef USE_MLU
+    if (isMluMemory(addr)) {
+        fillData(ref_data.data(), length, seed);
+        std::vector<uint8_t> act_data(length);
+        copyMluData(act_data.data(), addr, length, false);
+        if (memcmp(act_data.data(), ref_data.data(), length)) {
+            LOG(FATAL) << "Inconsistent data detected";
+        }
+        return;
+    }
+#endif
 #if defined(USE_CUDA)
     if (isCudaMemory(addr)) {
+        useCudaDeviceOf(addr);
         std::vector<uint8_t> act_data(length);
         cudaMemcpy(act_data.data(), addr, length, cudaMemcpyDefault);
         if (memcmp(act_data.data(), ref_data.data(), length)) {
@@ -270,6 +404,10 @@ static inline void verifyData(void* addr, size_t length, uint8_t seed) {
         return;
     }
 #endif
+    if (XferBenchConfig::xport_type == "hp_tcp" &&
+        XferBenchConfig::check_consistency) {
+        fillData(ref_data.data(), length, seed);
+    }
     if (memcmp(addr, ref_data.data(), length)) {
         LOG(FATAL) << "Inconsistent data detected";
     }

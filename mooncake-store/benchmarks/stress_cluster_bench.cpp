@@ -30,7 +30,10 @@
 #include "device/accelerator_registry.h"
 #include "master_client.h"
 #include "mooncake_logging.h"
+#include "nof/nof_runtime.h"
+#if defined(USE_NOF_URMA)
 #include "nof_gpu_direct_report.h"
+#endif
 #include "real_client.h"
 #include "ub_allocator.h"
 #include "ub_gpu_direct_stats.h"
@@ -207,7 +210,7 @@ static std::vector<std::string> DiscoverSegmentsFromMaster(
     const std::string& master_host, int master_admin_port) {
     std::vector<std::string> segments;
     auto body = FetchMasterAdminBody(master_host, master_admin_port,
-                                    "/get_all_segments");
+                                     "/get_all_segments");
     if (!body) return segments;
     std::istringstream iss(*body);
     std::string line;
@@ -271,8 +274,8 @@ struct MemorySegmentDetail {
     std::string te_endpoint;
     std::string protocol;
 };
-YLT_REFL(MemorySegmentDetail, segment_name, base_address, size_bytes, te_endpoint,
-         protocol);
+YLT_REFL(MemorySegmentDetail, segment_name, base_address, size_bytes,
+         te_endpoint, protocol);
 struct MemorySegmentsDetail {
     std::vector<MemorySegmentDetail> segments;
 };
@@ -290,8 +293,7 @@ static bool NofWholePoolRegistrationDefault() {
     std::transform(value.begin(), value.end(), value.begin(), [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     });
-    return value != "0" && value != "false" && value != "no" &&
-           value != "off";
+    return value != "0" && value != "false" && value != "no" && value != "off";
 }
 }  // namespace
 
@@ -320,8 +322,7 @@ DEFINE_bool(key_include_value_size, false,
 DEFINE_uint64(num_keys, 100, "Number of keys to write/read");
 DEFINE_uint64(batch_size, 32,
               "Batch size for reads and per-thread buffer sizing");
-DEFINE_uint64(num_threads, 1,
-              "Number of concurrent benchmark worker threads");
+DEFINE_uint64(num_threads, 1, "Number of concurrent benchmark worker threads");
 DEFINE_uint64(warmup_keys, 5, "Number of warmup keys (not counted in stats)");
 DEFINE_uint64(wait_seconds, 5,
               "Seconds to wait before reading (for remote scenarios)");
@@ -339,8 +340,7 @@ DEFINE_bool(strict_segment_placement, true,
 DEFINE_bool(require_gpu_direct, false,
             "Fail unless the requested direct GPU path is supported and "
             "NoF GPU I/O completes with successful GPU registrations.");
-DEFINE_bool(nof_whole_pool_register,
-            NofWholePoolRegistrationDefault(),
+DEFINE_bool(nof_whole_pool_register, NofWholePoolRegistrationDefault(),
             "Automatically register complete benchmark buffers with selected "
             "URMA NoF endpoints when SPDK supports whole-pool registration. "
             "Set false (or MC_NOF_WHOLE_POOL_REGISTER=0) for compatibility "
@@ -350,8 +350,7 @@ DEFINE_uint64(nof_qpairs_per_segment, 0,
               "is assigned to one NoF worker. 0 keeps environment/default "
               "(four qpairs).");
 DEFINE_uint64(replica_num, 1, "Number of replicas for each object");
-DEFINE_uint64(nof_replica_num, 0,
-              "Number of NoF SSD replicas for each object");
+DEFINE_uint64(nof_replica_num, 0, "Number of NoF SSD replicas for each object");
 DEFINE_bool(hard_pin, false,
             "Pin objects to prevent eviction during benchmark");
 
@@ -396,8 +395,8 @@ DEFINE_int32(gpu_device, 0,
 //   gdr-direct  - (future) dma_buf fd path (urma_register_seg_dmabuf).
 //   proxy       - (future) HBM mapped to host VA, hardware-coherent migration.
 struct GpuRuntimeConfig {
-    std::string mode;      // "host" | "staging" | "gdr-peermem"
-    bool use_gpu_buffer;   // true for gdr-peermem / staging
+    std::string mode;     // "host" | "staging" | "gdr-peermem"
+    bool use_gpu_buffer;  // true for gdr-peermem / staging
 };
 
 static GpuRuntimeConfig ResolveGpuConfig() {
@@ -423,8 +422,8 @@ static void ValidateGpuDevice(const GpuRuntimeConfig& cfg) {
         LOG(FATAL) << "gpu_mode requires a CUDA device, none available";
     }
     if (FLAGS_gpu_device < 0 || FLAGS_gpu_device >= count) {
-        LOG(FATAL) << "gpu_device=" << FLAGS_gpu_device
-                   << " out of range [0," << count << ")";
+        LOG(FATAL) << "gpu_device=" << FLAGS_gpu_device << " out of range [0,"
+                   << count << ")";
     }
     if (cudaSetDevice(FLAGS_gpu_device) != cudaSuccess) {
         LOG(FATAL) << "cudaSetDevice(" << FLAGS_gpu_device << ") failed";
@@ -714,7 +713,8 @@ class StressBenchmark {
 
     int Setup() {
         gpu_config_ = ResolveGpuConfig();
-        if (gpu_config_.mode == "gdr-peermem" && FLAGS_global_segment_size > 0) {
+        if (gpu_config_.mode == "gdr-peermem" &&
+            FLAGS_global_segment_size > 0) {
             LOG(INFO) << "gdr-peermem mode: forcing global_segment_size=0 "
                       << "(host segment not needed, GPU buffer registered "
                       << "separately)";
@@ -747,8 +747,8 @@ class StressBenchmark {
             for (const auto& segment : *snapshots) {
                 if (segment_scenario && FLAGS_strict_segment_placement &&
                     !requested.empty() &&
-                    std::find(requested.begin(), requested.end(), segment.name) ==
-                        requested.end()) {
+                    std::find(requested.begin(), requested.end(),
+                              segment.name) == requested.end()) {
                     continue;
                 }
                 if (!IsUrmaEndpoint(segment.te_endpoint)) {
@@ -766,18 +766,17 @@ class StressBenchmark {
             if (gpu_config_.mode == "gdr-peermem") {
                 gpu_alloc_size = (1 + FLAGS_num_threads) * buffer_size_;
             }
-            buffer_ = reinterpret_cast<char*>(
-                mooncake::ub_allocate_gpu_hbm(gpu_alloc_size,
-                                              FLAGS_gpu_device));
+            buffer_ = reinterpret_cast<char*>(mooncake::ub_allocate_gpu_hbm(
+                gpu_alloc_size, FLAGS_gpu_device));
             if (!buffer_) {
                 LOG(ERROR) << "Failed to allocate GPU buffer of "
                            << gpu_alloc_size << " bytes";
                 return -1;
             }
             buffer_is_gpu_ = true;
-            VLOG(1) << "[bench] GPU buffer allocated mode="
-                    << gpu_config_.mode << " device=" << FLAGS_gpu_device
-                    << " addr=" << buffer_ << " alloc_size=" << gpu_alloc_size
+            VLOG(1) << "[bench] GPU buffer allocated mode=" << gpu_config_.mode
+                    << " device=" << FLAGS_gpu_device << " addr=" << buffer_
+                    << " alloc_size=" << gpu_alloc_size
                     << " buf_size=" << buffer_size_
                     << " is_gpu=" << buffer_is_gpu_;
 #else
@@ -894,8 +893,7 @@ class StressBenchmark {
         if (!BeginMeasurement()) return 1;
 
         std::latch ready_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
-        std::latch start_latch(
-            static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
+        std::latch start_latch(static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
         std::latch done_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
         auto threads = LaunchReadWorkers(
             FLAGS_num_threads, FLAGS_num_keys, stats, ready_latch, start_latch,
@@ -969,13 +967,12 @@ class StressBenchmark {
         LOG(INFO) << "Write phase complete";
         FinishMeasurement("local_memory_write");
         put_stats.Finalize();
-        put_stats.Print(
-            "LOCAL MEMORY PUT BENCHMARK",
-            MaxEffectiveBatchSize(FLAGS_num_keys, FLAGS_num_threads,
-                                  FLAGS_batch_size),
-            FLAGS_batch_size > 1
-                ? "batch_put_from / automatic batch strategy"
-                : "put_from / automatic per-object strategy");
+        put_stats.Print("LOCAL MEMORY PUT BENCHMARK",
+                        MaxEffectiveBatchSize(FLAGS_num_keys, FLAGS_num_threads,
+                                              FLAGS_batch_size),
+                        FLAGS_batch_size > 1
+                            ? "batch_put_from / automatic batch strategy"
+                            : "put_from / automatic per-object strategy");
         if (put_stats.total_failed() != 0) return 1;
 
         int warmup_ret = DoWarmup();
@@ -995,8 +992,7 @@ class StressBenchmark {
         if (!BeginMeasurement()) return 1;
 
         std::latch ready_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
-        std::latch start_latch(
-            static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
+        std::latch start_latch(static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
         std::latch done_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
         std::atomic<bool> stop_flag{false};
         const std::atomic<bool>* read_stop_flag =
@@ -1010,8 +1006,7 @@ class StressBenchmark {
         stats.StartTimer();
         start_latch.arrive_and_wait();
         if (FLAGS_duration > 0) {
-            std::this_thread::sleep_for(
-                std::chrono::seconds(FLAGS_duration));
+            std::this_thread::sleep_for(std::chrono::seconds(FLAGS_duration));
             stop_flag.store(true, std::memory_order_relaxed);
         }
         done_latch.wait();
@@ -1022,13 +1017,12 @@ class StressBenchmark {
         }
 
         stats.Finalize();
-        stats.Print(
-            "LOCAL MEMORY READ BENCHMARK",
-            MaxEffectiveBatchSize(FLAGS_num_keys, FLAGS_num_threads,
-                                  FLAGS_batch_size),
-            FLAGS_batch_size > 1
-                ? "batch_get_into / automatic batch strategy"
-                : "get_into / per-object strategy");
+        stats.Print("LOCAL MEMORY READ BENCHMARK",
+                    MaxEffectiveBatchSize(FLAGS_num_keys, FLAGS_num_threads,
+                                          FLAGS_batch_size),
+                    FLAGS_batch_size > 1
+                        ? "batch_get_into / automatic batch strategy"
+                        : "get_into / per-object strategy");
 
         FinishMeasurement("local_memory_read");
         const int verification = FLAGS_verify ? VerifyData() : 0;
@@ -1158,8 +1152,7 @@ class StressBenchmark {
         if (!BeginMeasurement()) return 1;
 
         std::latch ready_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
-        std::latch start_latch(
-            static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
+        std::latch start_latch(static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
         std::latch done_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
         auto threads = LaunchReadWorkers(
             FLAGS_num_threads, FLAGS_num_keys, stats, ready_latch, start_latch,
@@ -1216,8 +1209,8 @@ class StressBenchmark {
     static std::string MakeSegmentKey(const BenchmarkSegment& segment,
                                       size_t idx) {
         // Keep memory keys compatible with earlier benchmark runs.
-        const char* prefix = segment.kind == SegmentKind::NOF ? "nof_seg_"
-                                                              : "seg_";
+        const char* prefix =
+            segment.kind == SegmentKind::NOF ? "nof_seg_" : "seg_";
         std::string key = std::string(prefix) +
                           SanitizeSegmentName(segment.name) + "_key_" +
                           std::to_string(idx);
@@ -1233,8 +1226,8 @@ class StressBenchmark {
     // without cross-contamination.
     static std::string MakeRemoveKey(const BenchmarkSegment& segment,
                                      size_t idx) {
-        const char* prefix = segment.kind == SegmentKind::NOF ? "nof_rmv_"
-                                                              : "rmv_";
+        const char* prefix =
+            segment.kind == SegmentKind::NOF ? "nof_rmv_" : "rmv_";
         return std::string(prefix) + SanitizeSegmentName(segment.name) +
                "_key_" + std::to_string(idx);
     }
@@ -1248,8 +1241,9 @@ class StressBenchmark {
                   << " segments from master";
 
         LOG(INFO) << "=== SEGMENT WRITE MODE ===";
-        LOG(INFO) << "PUT measurement uses one serial API stream; --num_threads "
-                     "controls concurrent reads/removes, not PUT concurrency";
+        LOG(INFO)
+            << "PUT measurement uses one serial API stream; --num_threads "
+               "controls concurrent reads/removes, not PUT concurrency";
         LOG(INFO) << "Writing to " << segments.size() << " segments, "
                   << FLAGS_num_keys << " keys per segment (interleaved), each "
                   << FLAGS_value_size / MB << " MiB";
@@ -1275,8 +1269,9 @@ class StressBenchmark {
                       << "memory replicas only (--replica_num="
                       << FLAGS_replica_num << ", nof=0); NoF segment put -> "
                       << "NoF replicas only (--nof_replica_num="
-                      << FLAGS_nof_replica_num << ", mem=0). Segments: "
-                      << memory_cnt << " memory, " << nof_cnt << " NoF";
+                      << FLAGS_nof_replica_num
+                      << ", mem=0). Segments: " << memory_cnt << " memory, "
+                      << nof_cnt << " NoF";
         }
 
         BenchmarkStats put_stats;
@@ -1370,8 +1365,7 @@ class StressBenchmark {
         LOG(INFO) << "Reading keys for " << read_segment_nums << " segments";
         for (size_t s = 0; s < read_segments.size(); ++s) {
             LOG(INFO) << "  Segment [" << s << "]: " << read_segments[s].name
-                      << " (" << SegmentKindName(read_segments[s].kind)
-                      << ")";
+                      << " (" << SegmentKindName(read_segments[s].kind) << ")";
         }
         LOG(INFO) << "Keys per segment: " << FLAGS_num_keys;
         LOG(INFO) << "Duration: "
@@ -1432,8 +1426,7 @@ class StressBenchmark {
         if (!BeginMeasurement()) return 1;
 
         std::latch ready_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
-        std::latch start_latch(
-            static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
+        std::latch start_latch(static_cast<ptrdiff_t>(FLAGS_num_threads + 1));
         std::latch done_latch(static_cast<ptrdiff_t>(FLAGS_num_threads));
         auto threads = LaunchReadWorkers(
             FLAGS_num_threads, all_keys.size(), stats, ready_latch, start_latch,
@@ -1462,7 +1455,8 @@ class StressBenchmark {
                         ? "batch_get_into / strategy selected per batch"
                         : "get_into / per-object strategy");
         FinishMeasurement("segment_read");
-        const int verification = FLAGS_verify ? VerifySegments(read_segments) : 0;
+        const int verification =
+            FLAGS_verify ? VerifySegments(read_segments) : 0;
         return mooncake::bench::ExitCode(stats.total_failed(), verification);
     }
 
@@ -1588,7 +1582,8 @@ class StressBenchmark {
                         }
 
                         for (size_t k = 0; k < keys.size(); ++k) {
-                            const int64_t ret = k < results.size() ? results[k] : -1;
+                            const int64_t ret =
+                                k < results.size() ? results[k] : -1;
                             AccountMeasuredIo(keys[k], ret, false);
                             if (!ValidateMeasuredRead(keys[k], bufs[k], ret)) {
                                 global_failed.fetch_add(
@@ -1816,7 +1811,8 @@ class StressBenchmark {
                   << "========================================\n\n";
 
         FinishMeasurement("segment_read_duration");
-        const int verification = FLAGS_verify ? VerifySegments(read_segments) : 0;
+        const int verification =
+            FLAGS_verify ? VerifySegments(read_segments) : 0;
         return mooncake::bench::ExitCode(final_failed, verification);
     }
 
@@ -1829,8 +1825,7 @@ class StressBenchmark {
                   << " segments from master";
 
         size_t remove_segment_nums = FLAGS_read_segment_nums;
-        if (remove_segment_nums == 0 ||
-            remove_segment_nums > segments.size()) {
+        if (remove_segment_nums == 0 || remove_segment_nums > segments.size()) {
             remove_segment_nums = segments.size();
         }
         std::vector<BenchmarkSegment> remove_segments(
@@ -1838,8 +1833,7 @@ class StressBenchmark {
 
         LOG(INFO) << "=== SEGMENT REMOVE MODE ==="
                   << (use_batch ? " (batch)" : " (single key)");
-        LOG(INFO) << "Removing keys for " << remove_segment_nums
-                  << " segments";
+        LOG(INFO) << "Removing keys for " << remove_segment_nums << " segments";
         for (size_t s = 0; s < remove_segments.size(); ++s) {
             LOG(INFO) << "  Segment [" << s << "]: " << remove_segments[s].name
                       << " (" << SegmentKindName(remove_segments[s].kind)
@@ -1867,9 +1861,8 @@ class StressBenchmark {
         put_result.latencies_ns.reserve(FLAGS_num_keys *
                                         remove_segments.size());
 
-        LOG(INFO) << "Phase 1: Prefilling " << FLAGS_num_keys
-                  << " keys to " << remove_segment_nums
-                  << " segments (interleaved), each "
+        LOG(INFO) << "Phase 1: Prefilling " << FLAGS_num_keys << " keys to "
+                  << remove_segment_nums << " segments (interleaved), each "
                   << FLAGS_value_size / MB << " MiB";
         if (!BeginMeasurement()) return 1;
         for (size_t i = 0; i < FLAGS_num_keys; ++i) {
@@ -1972,9 +1965,8 @@ class StressBenchmark {
         std::cout << "\n";
         std::cout << "========================================"
                   << "========================================\n";
-        std::cout << "  DISCOVERED SEGMENTS [memory="
-                  << memory_segments.size() << ", NoF=" << nof_segments.size()
-                  << "]\n";
+        std::cout << "  DISCOVERED SEGMENTS [memory=" << memory_segments.size()
+                  << ", NoF=" << nof_segments.size() << "]\n";
         std::cout << "========================================"
                   << "========================================\n";
 
@@ -2054,9 +2046,10 @@ class StressBenchmark {
         if (!segments || segments->empty()) return false;
         const auto requested = ParseSegments(FLAGS_nof_segments);
         std::vector<std::pair<void*, size_t>> buffers;
-        buffers.emplace_back(buffer_, gpu_config_.mode == "gdr-peermem"
-                                          ? (1 + FLAGS_num_threads) * buffer_size_
-                                          : buffer_size_);
+        buffers.emplace_back(buffer_,
+                             gpu_config_.mode == "gdr-peermem"
+                                 ? (1 + FLAGS_num_threads) * buffer_size_
+                                 : buffer_size_);
         if (gpu_config_.mode != "gdr-peermem") {
             for (const auto& buffer : thread_buffers_) {
                 if (buffer.ptr) buffers.emplace_back(buffer.ptr, buffer.size);
@@ -2075,14 +2068,24 @@ class StressBenchmark {
                 continue;
             }
             for (const auto& [buffer, requested_size] : buffers) {
-                const auto id = segment.te_endpoint + ":buffer=" +
-                                std::to_string(reinterpret_cast<uintptr_t>(buffer));
+                const auto id =
+                    segment.te_endpoint + ":buffer=" +
+                    std::to_string(reinterpret_cast<uintptr_t>(buffer));
                 if (registered_nof_pools_.count(id)) continue;
                 // ub_allocate_gpu_hbm owns a padded 64 KiB allocation.
-                const auto size = gpu_config_.use_gpu_buffer
-                                      ? (requested_size + 65535) & ~size_t{65535}
-                                      : requested_size;
-                auto token = mooncake::RegisterNofMemoryPool(
+                const auto size =
+                    gpu_config_.use_gpu_buffer
+                        ? (requested_size + 65535) & ~size_t{65535}
+                        : requested_size;
+                if (!nof_runtime_.initiator) {
+                    nof_runtime_ = mooncake::CreateNofRuntime();
+                }
+                if (!nof_runtime_.initiator) {
+                    LOG(ERROR) << "NoF whole-pool registration requires an "
+                                  "available NoF initiator";
+                    return false;
+                }
+                auto token = nof_runtime_.initiator->RegisterMemoryForEndpoint(
                     segment.te_endpoint, buffer, size);
                 if (!token) {
                     LOG(ERROR)
@@ -2132,21 +2135,21 @@ class StressBenchmark {
 
     void AccountMeasuredIo(const std::string& key, int64_t bytes, bool write) {
         if (bytes != static_cast<int64_t>(FLAGS_value_size)) return;
-        const bool segment_key = key.starts_with("nof_seg_") ||
-                                 key.starts_with("nof_rmv_") ||
-                                 key.starts_with("seg_") || key.starts_with("rmv_");
+        const bool segment_key =
+            key.starts_with("nof_seg_") || key.starts_with("nof_rmv_") ||
+            key.starts_with("seg_") || key.starts_with("rmv_");
         if (write && !segment_key) {
             measured_memory_bytes_[1].fetch_add(bytes * FLAGS_replica_num,
-                                               std::memory_order_relaxed);
+                                                std::memory_order_relaxed);
             measured_nof_bytes_[1].fetch_add(bytes * FLAGS_nof_replica_num,
-                                            std::memory_order_relaxed);
+                                             std::memory_order_relaxed);
             return;
         }
         const bool nof = key.starts_with("nof_seg_") ||
                          key.starts_with("nof_rmv_") ||
                          (!segment_key && FLAGS_replica_num == 0);
-        const uint64_t replicas = write ? (nof ? FLAGS_nof_replica_num
-                                              : FLAGS_replica_num) : 1;
+        const uint64_t replicas =
+            write ? (nof ? FLAGS_nof_replica_num : FLAGS_replica_num) : 1;
         auto& counter = nof ? measured_nof_bytes_[write ? 1 : 0]
                             : measured_memory_bytes_[write ? 1 : 0];
         counter.fetch_add(static_cast<uint64_t>(bytes) * replicas,
@@ -2170,37 +2173,41 @@ class StressBenchmark {
         const auto memory_write = measured_memory_bytes_[1].load();
         const auto nof_read = measured_nof_bytes_[0].load();
         const auto nof_write = measured_nof_bytes_[1].load();
-        bool passed = memory_read > 0 || memory_write > 0 ||
-                      nof_read > 0 || nof_write > 0;
-        if (gpu_config_.use_gpu_buffer && (memory_read > 0 || memory_write > 0)) {
+        bool passed = memory_read > 0 || memory_write > 0 || nof_read > 0 ||
+                      nof_write > 0;
+        if (gpu_config_.use_gpu_buffer &&
+            (memory_read > 0 || memory_write > 0)) {
             const auto stats = mooncake::UbGpuDirectDelta(
                 ub_before_, mooncake::GetUbGpuDirectCounters().Snapshot());
-            LOG(INFO) << "Measurement phase=" << phase
-                      << " path=ub expected_read_bytes=" << memory_read
-                      << " expected_write_bytes=" << memory_write
-                      << " direct_read_submitted_bytes="
-                      << stats.reads.submitted_bytes
-                      << " direct_read_success_bytes=" << stats.reads.success_bytes
-                      << " direct_read_failed_bytes=" << stats.reads.failed_bytes
-                      << " direct_write_submitted_bytes="
-                      << stats.writes.submitted_bytes
-                      << " direct_write_success_bytes=" << stats.writes.success_bytes
-                      << " direct_write_failed_bytes=" << stats.writes.failed_bytes
-                      << " staged_bytes=" << stats.staged_bytes;
-            passed = passed &&
-                     mooncake::UbGpuDirectPassed(stats, memory_read, memory_write);
+            LOG(INFO)
+                << "Measurement phase=" << phase
+                << " path=ub expected_read_bytes=" << memory_read
+                << " expected_write_bytes=" << memory_write
+                << " direct_read_submitted_bytes="
+                << stats.reads.submitted_bytes
+                << " direct_read_success_bytes=" << stats.reads.success_bytes
+                << " direct_read_failed_bytes=" << stats.reads.failed_bytes
+                << " direct_write_submitted_bytes="
+                << stats.writes.submitted_bytes
+                << " direct_write_success_bytes=" << stats.writes.success_bytes
+                << " direct_write_failed_bytes=" << stats.writes.failed_bytes
+                << " staged_bytes=" << stats.staged_bytes;
+            passed = passed && mooncake::UbGpuDirectPassed(stats, memory_read,
+                                                           memory_write);
         }
 #if defined(USE_NOF_URMA)
         if (nof_read > 0 || nof_write > 0) {
             const auto stats = mooncake::NofGpuDirectDelta(
                 nof_before_, mooncake::GetNofGpuDirectStats());
-            LOG(INFO) << "Measurement phase=" << phase
-                      << " path=nof expected_read_bytes=" << nof_read
-                      << " expected_write_bytes=" << nof_write
-                      << " (I/O scoped to measurement; registrations cumulative)\n"
-                      << mooncake::NofGpuDirectAcceptanceReport(stats);
+            LOG(INFO)
+                << "Measurement phase=" << phase
+                << " path=nof expected_read_bytes=" << nof_read
+                << " expected_write_bytes=" << nof_write
+                << " (I/O scoped to measurement; registrations cumulative)\n"
+                << mooncake::NofGpuDirectAcceptanceReport(stats);
             passed = passed &&
-                     mooncake::NofGpuDirectPassed(stats, nof_read > 0, nof_write > 0) &&
+                     mooncake::NofGpuDirectPassed(stats, nof_read > 0,
+                                                  nof_write > 0) &&
                      stats.reads.submitted_bytes == nof_read &&
                      stats.reads.success_bytes == nof_read &&
                      stats.writes.submitted_bytes == nof_write &&
@@ -2209,7 +2216,8 @@ class StressBenchmark {
 #endif
         if (FLAGS_require_gpu_direct && !passed) {
             direct_acceptance_passed_ = false;
-            LOG(ERROR) << "Measured GPU Direct acceptance FAILED phase=" << phase;
+            LOG(ERROR) << "Measured GPU Direct acceptance FAILED phase="
+                       << phase;
         }
     }
 
@@ -2285,12 +2293,13 @@ class StressBenchmark {
 #if defined(USE_CUDA)
         if (buffer_is_gpu_) {
             checkCudaError(cudaMemcpy(destination, shadow.data(),
-                                      FLAGS_value_size,
-                                      cudaMemcpyHostToDevice),
+                                      FLAGS_value_size, cudaMemcpyHostToDevice),
                            "FillBuffer H2D copy failed");
             static std::atomic<uint64_t> fill_h2d_log_counter{0};
-            if (VLOG_IS_ON(2) && fill_h2d_log_counter.fetch_add(
-                    1, std::memory_order_relaxed) % 10000 == 0) {
+            if (VLOG_IS_ON(2) &&
+                fill_h2d_log_counter.fetch_add(1, std::memory_order_relaxed) %
+                        10000 ==
+                    0) {
                 VLOG(2) << "[bench] FillBuffer H2D seed=" << seed
                         << " size=" << FLAGS_value_size
                         << " dst=" << destination;
@@ -2308,20 +2317,22 @@ class StressBenchmark {
 #if defined(USE_CUDA)
         if (buffer_is_gpu_) {
             shadow.resize(size);
-            checkCudaError(cudaMemcpy(shadow.data(), data, size,
-                                      cudaMemcpyDeviceToHost),
-                           "CheckBuffer D2H copy failed");
+            checkCudaError(
+                cudaMemcpy(shadow.data(), data, size, cudaMemcpyDeviceToHost),
+                "CheckBuffer D2H copy failed");
             static std::atomic<uint64_t> check_d2h_log_counter{0};
-            if (VLOG_IS_ON(2) && check_d2h_log_counter.fetch_add(
-                    1, std::memory_order_relaxed) % 10000 == 0) {
+            if (VLOG_IS_ON(2) &&
+                check_d2h_log_counter.fetch_add(1, std::memory_order_relaxed) %
+                        10000 ==
+                    0) {
                 VLOG(2) << "[bench] CheckBuffer D2H seed=" << seed
                         << " size=" << size << " src=" << data;
             }
             compare_data = shadow.data();
         }
 #endif
-        return mooncake::bench::CheckPattern(compare_data, size, FLAGS_value_size,
-                                             seed);
+        return mooncake::bench::CheckPattern(compare_data, size,
+                                             FLAGS_value_size, seed);
     }
 
     int DoWarmup() {
@@ -2470,12 +2481,11 @@ class StressBenchmark {
             size_t my_keys = keys_per_thread + (t < remainder ? 1 : 0);
             size_t key_offset = t * keys_per_thread + std::min(t, remainder);
 
-            threads.emplace_back(
-                [&, t, my_keys, key_offset, key_func, stop_flag]() {
-                    BatchReadWorker(t, my_keys, key_offset, stats, ready_latch,
-                                    start_latch, done_latch, key_func,
-                                    stop_flag);
-                });
+            threads.emplace_back([&, t, my_keys, key_offset, key_func,
+                                  stop_flag]() {
+                BatchReadWorker(t, my_keys, key_offset, stats, ready_latch,
+                                start_latch, done_latch, key_func, stop_flag);
+            });
         }
         return threads;
     }
@@ -2627,8 +2637,8 @@ class StressBenchmark {
                     LOG_EVERY_N(ERROR, 100)
                         << "remove failed key=" << key << " ret=" << ret;
                 } else {
-                    // Account removed payload as transferred bytes so throughput
-                    // stats stay comparable with the read benchmark.
+                    // Account removed payload as transferred bytes so
+                    // throughput stats stay comparable with the read benchmark.
                     bytes += FLAGS_value_size;
                 }
                 ++keys;
@@ -2753,8 +2763,8 @@ class StressBenchmark {
 
     bool EnsurePlacementClient() {
         if (placement_client_) return true;
-        auto master = std::make_unique<mooncake::MasterClient>(
-            mooncake::generate_uuid());
+        auto master =
+            std::make_unique<mooncake::MasterClient>(mooncake::generate_uuid());
         if (master->Connect(FLAGS_master_server) != mooncake::ErrorCode::OK) {
             LOG(ERROR) << "Cannot connect to master for placement checks";
             return false;
@@ -2798,7 +2808,8 @@ class StressBenchmark {
     }
 
     bool LoadSegmentRegions(std::vector<BenchmarkSegment>& segments) {
-        if (FLAGS_replica_num > 0 && !EnsureMemorySegmentDetails()) return false;
+        if (FLAGS_replica_num > 0 && !EnsureMemorySegmentDetails())
+            return false;
         std::vector<mooncake::NoFSegment> nof;
         if (FLAGS_nof_replica_num > 0) {
             if (!EnsurePlacementClient()) return false;
@@ -2810,9 +2821,8 @@ class StressBenchmark {
             if (segment.kind == SegmentKind::NOF) {
                 for (const auto& region : nof) {
                     if (region.name == segment.name) {
-                        segment.regions.push_back(
-                            {region.base, region.size, region.te_endpoint,
-                             "nof"});
+                        segment.regions.push_back({region.base, region.size,
+                                                   region.te_endpoint, "nof"});
                     }
                 }
             } else {
@@ -2841,7 +2851,8 @@ class StressBenchmark {
                           << " effective_path="
                           << (segment.kind == SegmentKind::NOF
                                   ? (gpu_config_.use_gpu_buffer
-                                         ? "nof/urma/cuda-domain" : "nof/host")
+                                         ? "nof/urma/cuda-domain"
+                                         : "nof/host")
                                   : region.protocol + "/" + gpu_config_.mode);
             }
         }
@@ -2863,9 +2874,9 @@ class StressBenchmark {
             for (const auto& item : memory_segment_details_->segments) {
                 if (item.protocol != "ub") continue;
                 auto region = MemoryRegion(item);
-                if (region && region->Contains(descriptor.buffer_address_,
-                                               descriptor.size_,
-                                               descriptor.transport_endpoint_)) {
+                if (region && region->Contains(
+                                  descriptor.buffer_address_, descriptor.size_,
+                                  descriptor.transport_endpoint_)) {
                     direct = true;
                     break;
                 }
@@ -2907,8 +2918,9 @@ class StressBenchmark {
         std::unordered_map<std::string, size_t> expected_segments;
         for (size_t s = 0; s < segments.size(); ++s) {
             for (size_t i = 0; i < FLAGS_num_keys; ++i) {
-                if (!expected_segments.emplace(MakeSegmentKey(segments[s], i),
-                                                s).second) {
+                if (!expected_segments
+                         .emplace(MakeSegmentKey(segments[s], i), s)
+                         .second) {
                     LOG(ERROR) << "Ambiguous segment benchmark key namespace";
                     return false;
                 }
@@ -2923,8 +2935,9 @@ class StressBenchmark {
                     ReplicaMatchesSegment(replica, segments[found->second])) {
                     return true;
                 }
-                const auto* descriptor = replica.is_memory_replica()
-                    ? &replica.get_memory_descriptor().buffer_descriptor
+                const auto* descriptor =
+                    replica.is_memory_replica()
+                        ? &replica.get_memory_descriptor().buffer_descriptor
                     : replica.is_nof_replica()
                         ? &replica.get_nof_descriptor().buffer_descriptor
                         : nullptr;
@@ -2932,10 +2945,11 @@ class StressBenchmark {
                     << "Read placement rejected key=" << key
                     << " expected_segment="
                     << (found == expected.end() ? "unknown"
-                                               : segments[found->second].name)
+                                                : segments[found->second].name)
                     << " actual_type="
                     << (replica.is_memory_replica() ? "memory"
-                        : replica.is_nof_replica() ? "nof" : "other")
+                        : replica.is_nof_replica()  ? "nof"
+                                                    : "other")
                     << " actual_endpoint="
                     << (descriptor ? descriptor->transport_endpoint_ : "-")
                     << " actual_address="
@@ -3046,6 +3060,7 @@ class StressBenchmark {
     }
 
     std::shared_ptr<mooncake::RealClient> client_;
+    mooncake::NofRuntime nof_runtime_{};
     std::unique_ptr<mooncake::MasterClient> placement_client_;
     std::optional<MemorySegmentsDetail> memory_segment_details_;
     char* buffer_;
@@ -3084,9 +3099,9 @@ class StressBenchmark {
                 if (gpu_config_.mode == "gdr-peermem") {
                     thread_buffers_[t].ptr = buffer_ + (1 + t) * per_buf_size;
                 } else {
-                    thread_buffers_[t].ptr = reinterpret_cast<char*>(
-                        mooncake::ub_allocate_gpu_hbm(per_buf_size,
-                                                      FLAGS_gpu_device));
+                    thread_buffers_[t].ptr =
+                        reinterpret_cast<char*>(mooncake::ub_allocate_gpu_hbm(
+                            per_buf_size, FLAGS_gpu_device));
                 }
                 if (!thread_buffers_[t].ptr) {
                     LOG(ERROR) << "Failed to allocate GPU buffer for thread "
@@ -3161,9 +3176,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     if (gpu_config.use_gpu_buffer && writes_gpu_source) {
-        LOG(INFO) << "GPU-source write path enabled: gpu_mode=" << gpu_config.mode
-                  << " will put from a GPU buffer (scenario="
-                  << FLAGS_scenario << ")";
+        LOG(INFO) << "GPU-source write path enabled: gpu_mode="
+                  << gpu_config.mode
+                  << " will put from a GPU buffer (scenario=" << FLAGS_scenario
+                  << ")";
     }
 
     const char* verbose_env = std::getenv("MC_VERBOSE");
@@ -3285,13 +3301,13 @@ int main(int argc, char* argv[]) {
         (gpu_config.mode == "gdr-peermem" &&
          FLAGS_num_threads + 1 >
              max_size / (FLAGS_batch_size * FLAGS_value_size))) {
-        LOG(ERROR) << "Requested benchmark sizes overflow buffer or byte counts";
+        LOG(ERROR)
+            << "Requested benchmark sizes overflow buffer or byte counts";
         return 1;
     }
-    const bool segment_scenario = FLAGS_scenario == "segment_write" ||
-                                  FLAGS_scenario == "segment_read" ||
-                                  FLAGS_scenario == "remove" ||
-                                  FLAGS_scenario == "batch_remove";
+    const bool segment_scenario =
+        FLAGS_scenario == "segment_write" || FLAGS_scenario == "segment_read" ||
+        FLAGS_scenario == "remove" || FLAGS_scenario == "batch_remove";
     if (segment_scenario && FLAGS_strict_segment_placement &&
         (FLAGS_replica_num > 1 || FLAGS_nof_replica_num > 1)) {
         LOG(ERROR) << "Strict segment placement requires one replica per type; "
@@ -3300,9 +3316,10 @@ int main(int argc, char* argv[]) {
     }
     if (FLAGS_require_gpu_direct && !segment_scenario &&
         FLAGS_replica_num > 0 && FLAGS_nof_replica_num > 0) {
-        LOG(ERROR) << "Direct acceptance of mixed replicas requires segment "
-                      "scenarios; "
-                      "select one replica type for remote/local memory scenarios";
+        LOG(ERROR)
+            << "Direct acceptance of mixed replicas requires segment "
+               "scenarios; "
+               "select one replica type for remote/local memory scenarios";
         return 1;
     }
     mooncake::bench::GpuPathOptions path;
@@ -3333,7 +3350,8 @@ int main(int argc, char* argv[]) {
             char* end = nullptr;
             const auto value = std::strtoull(raw, &end, 10);
             if (*raw == '-' || raw == end || *end != '\0' || value == 0 ||
-                value > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                value >
+                    static_cast<uint64_t>(std::numeric_limits<int>::max())) {
                 return uint64_t{0};
             }
             return static_cast<uint64_t>(value);
@@ -3344,8 +3362,8 @@ int main(int argc, char* argv[]) {
         const bool whole_pool_active =
             FLAGS_nof_whole_pool_register && nof_whole_pool_available;
         if (chunk == 0 || window == 0 ||
-            !mooncake::bench::NofGpuLayoutSupported(FLAGS_value_size, chunk, window,
-                                                   whole_pool_active)) {
+            !mooncake::bench::NofGpuLayoutSupported(
+                FLAGS_value_size, chunk, window, whole_pool_active)) {
             LOG(ERROR) << "NoF peer-memory requires 64 KiB-aligned "
                           "value/chunk/window sizes, or "
                           "--nof_whole_pool_register=true with compatible SPDK";
@@ -3362,7 +3380,8 @@ int main(int argc, char* argv[]) {
     ValidateGpuDevice(gpu_config);
     ApplyGpuEnv(gpu_config);
     if (FLAGS_require_gpu_direct) {
-        // A host hot-cache hit would measure a local copy instead of UB/NoF DMA.
+        // A host hot-cache hit would measure a local copy instead of UB/NoF
+        // DMA.
         ::setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "0", 1);
         LOG(INFO) << "Local hot cache disabled for direct GPU acceptance";
     }
@@ -3387,8 +3406,7 @@ int main(int argc, char* argv[]) {
     size_t total_data = FLAGS_num_keys * FLAGS_value_size;
     if (FLAGS_replica_num > 0 &&
         total_data > FLAGS_global_segment_size * 9.5 / 10) {
-        LOG(WARNING) << "Total data (" << total_data / MB
-                     << " MiB) may exceed "
+        LOG(WARNING) << "Total data (" << total_data / MB << " MiB) may exceed "
                      << "95% of segment (" << FLAGS_global_segment_size / MB
                      << " MiB). Master eviction may delete objects. "
                      << "Consider increasing --global_segment_size or "

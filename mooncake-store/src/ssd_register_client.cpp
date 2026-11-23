@@ -1,7 +1,6 @@
 #include "ssd_register_client.h"
-#include <algorithm>
-#include <cctype>
-#include <cstdlib>
+
+#include "config/nof_register_config.h"
 
 namespace mooncake {
 

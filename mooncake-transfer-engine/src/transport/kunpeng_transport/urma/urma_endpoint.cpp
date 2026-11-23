@@ -19,7 +19,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include "config.h"
@@ -104,6 +106,16 @@ bool UrmalogRedirectEnabledByEnv() {
     return sv == "1" || sv == "on" || sv == "true" || sv == "yes";
 }
 
+bool UrmaSliceChipDiagnosticsEnabledByEnv() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MC_UB_SLICE_CHIP_DIAG");
+        if (!value || !*value) return false;
+        const std::string_view sv(value);
+        return sv == "1" || sv == "on" || sv == "true" || sv == "yes";
+    }();
+    return enabled;
+}
+
 }  // namespace
 
 void UrmaRegisterLogRedirectIfEnabled() {
@@ -159,9 +171,30 @@ static const char* transModeToString(urma_transport_mode_t mode) {
 static const char* bondingModeToString(int mode) {
     switch (mode) {
         case BONDP_BONDING_MODE_STANDALONE: return "STANDALONE";
+        case BONDP_BONDING_MODE_ACTIVE_BACKUP: return "ACTIVE-BACKUP";
         case BONDP_BONDING_MODE_BALANCE:    return "BALANCE";
         default:                            return "UNKNOWN";
     }
+}
+
+static bondp_bonding_mode_t resolveBondingMode(UrmaBondingMode mode,
+                                               bool multipath) {
+    switch (mode) {
+        case UrmaBondingMode::kBalance: return BONDP_BONDING_MODE_BALANCE;
+        case UrmaBondingMode::kStandalone:
+            return BONDP_BONDING_MODE_STANDALONE;
+        case UrmaBondingMode::kActiveBackup:
+            return BONDP_BONDING_MODE_ACTIVE_BACKUP;
+        case UrmaBondingMode::kAuto:
+            return multipath ? BONDP_BONDING_MODE_BALANCE
+                             : BONDP_BONDING_MODE_STANDALONE;
+    }
+    return BONDP_BONDING_MODE_STANDALONE;
+}
+
+static bondp_bonding_level_t resolveBondingLevel(UrmaBondingLevel level) {
+    return level == UrmaBondingLevel::kIodie ? BONDP_BONDING_LEVEL_IODIE
+                                             : BONDP_BONDING_LEVEL_PORT;
 }
 
 static const char* bondingLevelToString(int level) {
@@ -207,6 +240,9 @@ std::string UrmaContext::toString() {
 }
 
 int UrmaContext::getAsyncFd() {
+    // doConstruct() logs toString() on the failure path, and toString()
+    // reads this fd: opening a device can fail, so the context may be
+    // null. Dereferencing it there turns a clean error into a SIGSEGV.
     return urma_context_ ? urma_context_->async_fd : -1;
 }
 
@@ -396,6 +432,10 @@ int UrmaContext::deconstruct() {
         urma_context_ = nullptr;
     }
 
+    // urma_init()/urma_uninit() are process-global and owned by
+    // UbTransport, which pairs them once per transport. Releasing the
+    // module per context tears it down while sibling contexts still hold
+    // jetties, so the next urma_unbind_jetty() faults.
     return 0;
 }
 
@@ -686,9 +726,8 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
         // bare UDMA devices. Match the bonding-device guard used by YLT.
         if (strncmp(devices[i]->name, "bonding", 7) == 0) {
             bondp_set_bonding_mode_in_t mode{
-                .bonding_mode = multipath() ? BONDP_BONDING_MODE_BALANCE
-                                           : BONDP_BONDING_MODE_STANDALONE,
-                .bonding_level = BONDP_BONDING_LEVEL_PORT};
+                .bonding_mode = resolveBondingMode(bondingMode(), multipath()),
+                .bonding_level = resolveBondingLevel(bondingLevel())};
             urma_user_ctl_in_t in{.addr = reinterpret_cast<uint64_t>(&mode),
                                   .len = sizeof(mode),
                                   .opcode = BONDP_USER_CTL_SET_BONDING_MODE};
@@ -702,8 +741,8 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
                 urma_free_device_list(devices);
                 return ERR_CONTEXT;
             }
-            LOG(INFO) << "[multipath " << (multipath() ? "ON" : "OFF")
-                      << "] bonding mode set on " << device_name
+            LOG(INFO) << "[bonding] mode set on " << device_name
+                      << " multipath=" << (multipath() ? "ON" : "OFF")
                       << " bonding_mode=" << bondingModeToString(mode.bonding_mode)
                       << " bonding_level="
                       << bondingLevelToString(mode.bonding_level);
@@ -1383,6 +1422,12 @@ int UrmaEndpoint::submitPostSend(
     // chip 亲和(用 bondp_jfs_wr_t 带 src/dst_chip_id)由 NUMA 亲和开关控制；
     // bonding 模式本身(设备级)由 multipath 在 openDevice 设置。
     const bool numa_affinity = context_->numa_affinity();
+    const bool slice_chip_log =
+        numa_affinity && UrmaSliceChipDiagnosticsEnabledByEnv() && queue_log;
+    std::unique_ptr<std::ostringstream> slice_chip_bindings;
+    if (slice_chip_log) {
+        slice_chip_bindings = std::make_unique<std::ostringstream>();
+    }
     urma_sge_t l_sge_list[wr_count];
     urma_sge_t r_sge_list[wr_count];
 
@@ -1458,6 +1503,13 @@ int UrmaEndpoint::submitPostSend(
                 slice_list[i]->ub.dst_chip_id);
             wr_list[i].src_chip_id = chip_ids.src;
             wr_list[i].dst_chip_id = chip_ids.dst;
+            if (slice_chip_log) {
+                if (i) *slice_chip_bindings << ", ";
+                *slice_chip_bindings
+                    << "{slice=" << i << ", bytes=" << slice_list[i]->length
+                    << ", src_chip=" << static_cast<int>(chip_ids.src)
+                    << ", dst_chip=" << static_cast<int>(chip_ids.dst) << "}";
+            }
         }
         rc = urma_post_jetty_send_wr(jetty_list_[jetty_index], &wr_list[0].base, &bad_wr);
         if (rc) {
@@ -1499,6 +1551,20 @@ int UrmaEndpoint::submitPostSend(
                 bad_wr = bad_wr->next;
             }
         }
+    }
+    if (slice_chip_log) {
+        MC_LOG(INFO) << "urma_slice_chip_bindings trace_id="
+                     << slice_list.front()->trace_id << " direction="
+                     << (slice_list.front()->opcode ==
+                                 Transport::TransferRequest::READ
+                             ? "read"
+                             : "write")
+                     << " local_nic=" << context_->nicPath()
+                     << " remote_nic=" << peer_nic_path_
+                     << " jetty_index=" << jetty_index
+                     << " slices=" << wr_count << " bindings=["
+                     << slice_chip_bindings->str() << "] status="
+                     << (rc ? "post_fail" : "posted");
     }
     if (auto* metrics = CurrentUbWorkerMetrics()) {
         metrics->posted_slices += wr_count - failed_post_count;

@@ -20,16 +20,15 @@
 
 #include <string>
 #include <vector>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
 #include <functional>
+#include <utility>
 #include <fcntl.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <memory>
+#include <atomic>
 
 #include "tent/transfer_engine.h"
 #include "tent/common/utils/random.h"
@@ -51,10 +50,6 @@ class TENTBenchRunner : public BenchRunner {
     int runTarget();
 
     int startInitiator(int num_threads);
-
-    int stopInitiator();
-
-    int runInitiatorTasks(const std::function<int(int /* thread_id */)>& func);
 
     std::string getSegmentName() const { return engine_->getSegmentName(); }
 
@@ -89,21 +84,28 @@ class TENTBenchRunner : public BenchRunner {
 
     uint64_t getTargetBufferBase(int thread_id, uint64_t block_size,
                                  uint64_t batch_size) const {
+        const int local_thread_id = localTargetThreadId(thread_id);
+        const auto& info = target_infos_[getTargetIndex(thread_id)];
+        const uint64_t bytes =
+            checkedMul(block_size, batch_size, "target operation size");
         if (seg_type_mix_.empty()) {
             // Single seg_type mode: original behavior.
-            return info_.buffers[thread_id % info_.buffers.size()].base +
-                   block_size * batch_size * (thread_id / info_.buffers.size());
+            const auto& buffer =
+                info.buffers[local_thread_id % info.buffers.size()];
+            return targetSlotAddress(thread_id, buffer.base, buffer.length,
+                                     bytes,
+                                     local_thread_id / info.buffers.size());
         }
         // Mixed mode: pick this thread's seg_type, then index into the
         // subset of target segment buffers matching that seg_type. Use
         // LocationParser to classify each buffer as host (cpu) vs device
         // (cuda/rocm/supa/...) rather than hard-coding a vendor prefix.
         const std::string& seg_type =
-            seg_type_mix_[thread_id % seg_type_mix_.size()];
+            seg_type_mix_[local_thread_id % seg_type_mix_.size()];
         bool want_device = (seg_type == "vram");
         std::vector<size_t> matches;
-        for (size_t i = 0; i < info_.buffers.size(); ++i) {
-            const auto& loc = info_.buffers[i].location;
+        for (size_t i = 0; i < info.buffers.size(); ++i) {
+            const auto& loc = info.buffers[i].location;
             bool is_device =
                 LocationParser(loc).type() != "cpu" && loc != kWildcardLocation;
             if (is_device == want_device) {
@@ -114,23 +116,34 @@ class TENTBenchRunner : public BenchRunner {
             LOG(FATAL) << "No target buffer of seg_type " << seg_type
                        << " for thread " << thread_id;
         }
-        size_t slot = (thread_id / seg_type_mix_.size()) % matches.size();
-        return info_.buffers[matches[slot]].base +
-               block_size * batch_size *
-                   ((thread_id / seg_type_mix_.size()) / matches.size());
+        const size_t type_slot = local_thread_id / seg_type_mix_.size();
+        const auto& buffer = info.buffers[matches[type_slot % matches.size()]];
+        return targetSlotAddress(thread_id, buffer.base, buffer.length, bytes,
+                                 type_slot / matches.size());
     }
 
-    double runSingleTransfer(uint64_t local_addr, uint64_t target_addr,
-                             uint64_t block_size, uint64_t batch_size,
-                             OpCode opcode, uint64_t deadline_ns,
-                             IntentType intent_type);
+    double runSingleTransfer(uint64_t local_addr, uint64_t target_id,
+                             uint64_t target_addr, uint64_t block_size,
+                             uint64_t batch_size, OpCode opcode,
+                             uint64_t deadline_ns, IntentType intent_type);
 
    private:
+    // Tests register their own buffers on an engine with a fake transport.
+    friend class TENTBenchRunnerTestPeer;
+    explicit TENTBenchRunner(std::unique_ptr<TransferEngine> engine)
+        : engine_(std::move(engine)) {}
+
     int allocateBuffers();
 
     int freeBuffers();
 
-    int runner(int thread_id);
+    // Polls batch_id until it is terminal. A stop (failed worker, SIGINT,
+    // SIGTERM) does not end the wait early: the transports may still be
+    // writing into the local buffers. Returns with status PENDING only if the
+    // batch did not finish within the drain timeout after the stop; the batch
+    // is then counted in abandoned_batches_.
+    Status waitForBatch(BatchID batch_id, TransferStatus& status,
+                        uint64_t& polls);
 
    private:
     std::unique_ptr<TransferEngine> engine_;
@@ -142,17 +155,13 @@ class TENTBenchRunner : public BenchRunner {
     // Parsed --seg_type_mix (e.g. ["dram", "vram"]). Empty when --seg_type_mix
     // is not set → single-seg_type mode (existing behavior).
     std::vector<std::string> seg_type_mix_;
-    SegmentID handle_;
-    SegmentInfo info_;
+    std::vector<SegmentInfo> target_infos_;
     TransportType transport_hint_{UNSPEC};
     IntentType intent_type_{IntentType::INTENT_UNSPEC};
-
-    std::vector<std::function<int(int)>> current_task_;
-    std::vector<std::thread> threads_;
-    std::mutex mtx_;
-    std::condition_variable cv_task_;
-    std::condition_variable cv_done_;
-    int pending_ = 0;
+    // Batches that may still be in flight (see waitForBatch); while non-zero
+    // teardown retains both the engine and its local buffers until process
+    // exit.
+    std::atomic<uint64_t> abandoned_batches_{0};
 };
 
 }  // namespace tent

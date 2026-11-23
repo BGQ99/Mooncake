@@ -96,8 +96,13 @@ struct ReplicaCopyPayload {
     std::string key;
     std::string source;
     std::vector<std::string> targets;
+    uint64_t dynamic_replication_lease_id_high{0};
+    uint64_t dynamic_replication_lease_id_low{0};
+    uint64_t dynamic_replication_version_epoch{0};
 };
-YLT_REFL(ReplicaCopyPayload, tenant_id, key, source, targets);
+YLT_REFL(ReplicaCopyPayload, tenant_id, key, source, targets,
+         dynamic_replication_lease_id_high, dynamic_replication_lease_id_low,
+         dynamic_replication_version_epoch);
 
 struct ReplicaMovePayload {
     std::string tenant_id = "default";
@@ -176,9 +181,8 @@ class ScopedTaskWriteAccess {
     ErrorCode complete_task(const UUID& client_id, const UUID& task_id,
                             TaskStatus status, const std::string& message);
 
-    void restore_task(Task&& task);
-
-    void clear_all();
+    ErrorCode fail_task_if_pending(const UUID& task_id,
+                                   const std::string& message);
 
     void prune_finished_tasks();
 
@@ -251,22 +255,4 @@ class ClientTaskManager {
     std::deque<UUID> finished_task_history_ GUARDED_BY(mutex_);
 };
 
-class TaskManagerSerializer {
-    static constexpr size_t kTaskSerializedFields = 8;
-    static constexpr size_t kMaxDecompressedSize = 1024 * 1024 * 1024;  // 1 GB
-
-   public:
-    explicit TaskManagerSerializer(ClientTaskManager* task_manager)
-        : task_manager_(task_manager) {}
-
-    tl::expected<std::vector<uint8_t>, SerializationError> Serialize();
-
-    tl::expected<void, SerializationError> Deserialize(
-        const std::vector<uint8_t>& data);
-
-    void Reset();
-
-   private:
-    ClientTaskManager* task_manager_;
-};
 }  // namespace mooncake

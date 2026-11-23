@@ -15,6 +15,9 @@ static constexpr int kOpLogBatchIdWidth = 20;
 struct DurablePrefix {
     uint64_t batch_id{0};
     uint64_t last_seq{0};
+
+    friend bool operator==(const DurablePrefix&,
+                           const DurablePrefix&) = default;
 };
 
 struct BatchRecordRange {
@@ -56,5 +59,7 @@ std::string BuildDurablePrefixKey(
 BatchRecordRange BuildBatchRecordRange(
     const std::string& cluster_id, uint64_t after_batch_id,
     const std::string& source_id = std::string());
+std::string BuildProducerViewKey(
+    const std::string& cluster_id, const std::string& source_id = std::string());
 
 }  // namespace mooncake

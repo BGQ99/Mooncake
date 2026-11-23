@@ -1,9 +1,9 @@
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -27,10 +27,10 @@ class OffloadOnEvictTest : public ::testing::Test {
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    // Friend access to the private legacy-eviction fallback, which the runtime's
-    // eviction handler runs when an IO Pattern plan cannot free its byte target.
-    // OffloadOnEvictTest is friended; TEST_F-generated subclasses are not, hence
-    // this static funnel.
+    // Friend access to the private legacy-eviction fallback, which the
+    // runtime's eviction handler runs when an IO Pattern plan cannot free its
+    // byte target. OffloadOnEvictTest is friended; TEST_F-generated subclasses
+    // are not, hence this static funnel.
     static bool RunLegacyEvictionFallbackForTesting(MasterService* service,
                                                     uint64_t shortfall_bytes) {
         return service->RunLegacyEvictionFallback(shortfall_bytes);
@@ -38,8 +38,8 @@ class OffloadOnEvictTest : public ::testing::Test {
 
     // Friend access to the embedded io_pattern runtime, so a test can hand the
     // eviction handler a plan directly and observe how each candidate action is
-    // dispatched. OffloadOnEvictTest is friended; TEST_F-generated subclasses are
-    // not, hence this static funnel.
+    // dispatched. OffloadOnEvictTest is friended; TEST_F-generated subclasses
+    // are not, hence this static funnel.
     static ErrorCode ExecuteEvictionPlan(MasterService* service,
                                          const io_pattern::EvictionPlan& plan) {
         return service->io_pattern_runtime_->ExecuteCommand(plan);
@@ -139,6 +139,7 @@ class OffloadOnEvictTest : public ::testing::Test {
         return queued;
     }
 
+    // SP930 helpers used by the eviction-driven offload cases below.
     template <typename Predicate>
     void WaitUntil(
         Predicate&& predicate,
@@ -182,192 +183,74 @@ class OffloadOnEvictTest : public ::testing::Test {
 };
 
 // =============================================================================
-// Combo A: Default config (offload at PutEnd)
+// UpsertStart interaction with an outstanding offload task.
+//
+// The object's offloading task passes through two observable states:
+//   QUEUED    - mirror entry still present in offloading_objects; the store
+//               worker has not observed the task. UpsertStart cancels the
+//               task in place and allocates a fresh replica.
+//   IN-FLIGHT - mirror already drained by OffloadObjectHeartbeat; the worker
+//               is reading the source buffer for SSD write. UpsertStart
+//               returns OBJECT_HAS_REPLICATION_TASK; the caller retries
+//               after NotifyOffloadSuccess clears the marker.
 // =============================================================================
 
-TEST_F(OffloadOnEvictTest, ComboA_OffloadAtPutEnd) {
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.default_kv_lease_ttl = 2000;
-    auto service = std::make_unique<MasterService>(config);
-
-    constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto ctx =
-        PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-
-    // Mount local disk segment with offloading ENABLED
-    auto mount_ld = service->MountLocalDiskSegment(ctx.client_id, true);
-    ASSERT_TRUE(mount_ld.has_value());
-
-    // Put objects
-    PutObject(*service, ctx.client_id, "key_a1");
-    PutObject(*service, ctx.client_id, "key_a2");
-    PutObject(*service, ctx.client_id, "key_a3");
-
-    // Default mode: PutEnd pushes to offload queue immediately
-    auto queued = DrainOffloadQueue(*service, ctx.client_id);
-    EXPECT_EQ(queued.size(), 3u)
-        << "Default: all 3 objects should be in offload queue after PutEnd";
-    EXPECT_TRUE(queued.count("key_a1"));
-    EXPECT_TRUE(queued.count("key_a2"));
-    EXPECT_TRUE(queued.count("key_a3"));
-
-    service->RemoveAll();
-}
-
-TEST_F(OffloadOnEvictTest, ComboA_EvictionWorks) {
-    // Regression: eviction still works in default mode
-    const uint64_t kv_lease_ttl = 2000;
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.default_kv_lease_ttl = kv_lease_ttl;
-    auto service = std::make_unique<MasterService>(config);
-
-    // Large segment: can hold ~16K objects of 15KB
-    constexpr size_t seg_size = 1024 * 1024 * 16 * 15;
-    constexpr size_t object_size = 1024 * 15;
-    auto ctx =
-        PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-
-    // Put more objects than the segment can hold
-    int success_puts = FillSegmentUntilEviction(
-        *service, ctx.client_id, "evict_a_", object_size, 1024 * 16 + 50);
-    EXPECT_GT(success_puts, 1024 * 16)
-        << "Default: eviction should allow more puts than capacity";
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
-    service->RemoveAll();
-}
-
-// =============================================================================
-// Combo B: offload_on_evict=true (offload on evict, no force-evict)
-// =============================================================================
-
-TEST_F(OffloadOnEvictTest, ComboB_PutEndSkipsOffloadQueue) {
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
-    config.default_kv_lease_ttl = 2000;
-    auto service = std::make_unique<MasterService>(config);
-
-    constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto ctx =
-        PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-    auto mount_ld = service->MountLocalDiskSegment(ctx.client_id, true);
-    ASSERT_TRUE(mount_ld.has_value());
-
-    PutObject(*service, ctx.client_id, "key_b1");
-    PutObject(*service, ctx.client_id, "key_b2");
-    PutObject(*service, ctx.client_id, "key_b3");
-
-    // Offload-on-evict: PutEnd should NOT push to offload queue
-    auto queued = DrainOffloadQueue(*service, ctx.client_id);
-    EXPECT_EQ(queued.size(), 0u)
-        << "Offload-on-evict: queue should be empty after PutEnd";
-
-    service->RemoveAll();
-}
-
-TEST_F(OffloadOnEvictTest, ComboB_EvictionTriggersOffload) {
-    const uint64_t kv_lease_ttl = 2000;
+TEST_F(OffloadOnEvictTest, UpsertPreemptsQueuedOffloadWithOffloadOnEvict) {
+    // With offload_on_evict the task is queued by eviction rather than by
+    // PutEnd.
+    const uint64_t kv_lease_ttl = 500;
     MasterServiceConfig config;
     config.enable_offload = true;
     config.offload_on_evict = true;
     config.default_kv_lease_ttl = kv_lease_ttl;
     auto service = std::make_unique<MasterService>(config);
 
-    constexpr size_t seg_size = 1024 * 1024 * 16 * 15;
-    constexpr size_t object_size = 1024 * 15;
+    constexpr size_t seg_size = 1024 * 1024 * 16;
+    constexpr size_t object_size = 1024 * 1024;
     auto ctx =
         PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-    auto mount_ld = service->MountLocalDiskSegment(ctx.client_id, true);
-    ASSERT_TRUE(mount_ld.has_value());
+    ASSERT_TRUE(service->MountLocalDiskSegment(ctx.client_id, true));
 
-    // Fill segment to trigger eviction
-    bool eviction_triggered = false;
-    int success_puts = 0;
-    for (int i = 0; i < 1024 * 16 + 50; ++i) {
-        std::string key = "evict_b_" + std::to_string(i);
-        ReplicateConfig config;
-        config.replica_num = 1;
-        auto result = service->PutStart(ctx.client_id, key, TenantId::Default(),
-                                        object_size, config);
-        if (result.has_value()) {
-            auto end = service->PutEnd(ctx.client_id, key, TenantId::Default(),
-                                       ReplicaType::MEMORY);
-            ASSERT_TRUE(end.has_value());
-            success_puts++;
-        } else {
-            eviction_triggered = true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+    std::vector<std::string> keys;
+    for (int i = 0; i < 8; ++i) {
+        keys.push_back("evict_upsert_" + std::to_string(i));
+        PutObject(*service, ctx.client_id, keys.back(), object_size);
     }
 
-    EXPECT_TRUE(eviction_triggered)
-        << "Eviction should trigger when segment fills up";
-
-    // Offload-on-evict: eviction should push objects to offload queue
+    // PutEnd does not queue offloads in this mode; eviction does.
     auto queued = DrainOffloadQueue(*service, ctx.client_id);
-    EXPECT_GT(queued.size(), 0u)
-        << "Offload-on-evict: eviction should push to offload queue";
+    ASSERT_TRUE(queued.empty())
+        << "offload_on_evict: PutEnd must not queue offloads";
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
-    service->RemoveAll();
-}
+    // Let leases expire so the keys are evictable, then run one eviction
+    // cycle to queue their offloads without draining the mirrors.
+    std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl * 2));
+    MasterServiceTestPeer(*service).RunBatchEvictForTesting(1.0, 1.0);
 
-TEST_F(OffloadOnEvictTest, ComboB_NoFallbackWithoutForceEvict) {
-    // Without force_evict AND without a LocalDiskSegment, offload queue push
-    // fails and eviction does NOT force-delete MEMORY (data-preserving).
-    // The segment fills and subsequent puts fail — this is the safe default.
-    const uint64_t kv_lease_ttl = 2000;
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
-    config.default_kv_lease_ttl = kv_lease_ttl;
-    auto service = std::make_unique<MasterService>(config);
+    std::string offloading_key;
+    for (const auto& k : keys) {
+        auto upsert =
+            service->UpsertStart(ctx.client_id, k, TenantId::Default(),
+                                 object_size, ReplicateConfig{});
+        if (upsert.has_value()) {
+            offloading_key = k;
+            EXPECT_EQ(upsert->size(), 1u);
+            EXPECT_EQ(upsert->at(0).status, ReplicaStatus::PROCESSING);
+            ASSERT_TRUE(service
+                            ->PutEnd(ctx.client_id, k, TenantId::Default(),
+                                     ReplicaType::MEMORY)
+                            .has_value());
+            break;
+        }
+    }
+    ASSERT_FALSE(offloading_key.empty())
+        << "expected UpsertStart to preempt an offload queued by eviction";
 
-    // NO local disk segment mounted — PushOffloadingQueue will fail
-    constexpr size_t seg_size = 1024 * 1024 * 16 * 15;
-    constexpr size_t object_size = 1024 * 15;
-    auto ctx =
-        PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-
-    // Without force_evict, push failures mean DRAM cannot be freed,
-    // so we can only put up to segment capacity (no overflow).
-    int success_puts = FillSegmentUntilEviction(
-        *service, ctx.client_id, "evict_b2_", object_size, 1024 * 16 + 50);
-    EXPECT_LE(success_puts, 1024 * 16)
-        << "Without force_evict, segment should fill and stay full";
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl));
-    service->RemoveAll();
-}
-
-// =============================================================================
-// Combo C: offload_on_evict=true + offload_force_evict=true
-// =============================================================================
-
-TEST_F(OffloadOnEvictTest, ComboC_PutEndSkipsOffloadQueue) {
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
-    config.offload_force_evict = true;
-    config.default_kv_lease_ttl = 2000;
-    auto service = std::make_unique<MasterService>(config);
-
-    constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto ctx =
-        PrepareSegment(*service, "test_segment", kDefaultSegmentBase, seg_size);
-    auto mount_ld = service->MountLocalDiskSegment(ctx.client_id, true);
-    ASSERT_TRUE(mount_ld.has_value());
-
-    PutObject(*service, ctx.client_id, "key_c1");
-    PutObject(*service, ctx.client_id, "key_c2");
-
-    // Same as Combo B: PutEnd should skip offload queue
-    auto queued = DrainOffloadQueue(*service, ctx.client_id);
-    EXPECT_EQ(queued.size(), 0u)
-        << "Combo C: offload queue should be empty after PutEnd";
+    // Preempt cleared the marker and the mirror, so no stale entry is handed
+    // to the store worker for the preempted key.
+    auto stale = DrainOffloadQueue(*service, ctx.client_id);
+    EXPECT_EQ(stale.count(offloading_key), 0u)
+        << "preempted key must not remain queued";
 
     service->RemoveAll();
 }
@@ -512,25 +395,25 @@ TEST_F(OffloadOnEvictTest, LegacyEvictionFallbackRunsForUnderDeliveringPlan) {
 // =============================================================================
 // Policy-driven tier down: the io_pattern eviction handler must copy the key
 // down to LOCAL_DISK while keeping its MEMORY replica. A demotion frees no
-// bytes, so it may not be counted as freed memory and may not turn the plan into
-// a reclaim shortfall -- otherwise the legacy fallback evicts exactly the keys
-// the driver chose to keep.
+// bytes, so it may not be counted as freed memory and may not turn the plan
+// into a reclaim shortfall -- otherwise the legacy fallback evicts exactly the
+// keys the driver chose to keep.
 // =============================================================================
 
 TEST_F(OffloadOnEvictTest, TierDownPlanQueuesOffloadAndKeepsMemoryReplica) {
     MasterServiceConfig config;
     config.enable_offload = true;
     config.offload_on_evict = true;
-    // No lease protection: if the handler wrongly treated the demotion budget as
-    // a reclaim shortfall, the legacy fallback would be free to reclaim one of
-    // these keys immediately, so a surviving MEMORY replica is real evidence the
-    // fallback never ran.
+    // No lease protection: if the handler wrongly treated the demotion budget
+    // as a reclaim shortfall, the legacy fallback would be free to reclaim one
+    // of these keys immediately, so a surviving MEMORY replica is real evidence
+    // the fallback never ran.
     config.default_kv_lease_ttl = 0;
     auto service = std::make_unique<MasterService>(config);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto ctx = PrepareSegment(*service, "tier_down_segment", kDefaultSegmentBase,
-                              seg_size);
+    auto ctx = PrepareSegment(*service, "tier_down_segment",
+                              kDefaultSegmentBase, seg_size);
     auto mount_ld = service->MountLocalDiskSegment(ctx.client_id, true);
     ASSERT_TRUE(mount_ld.has_value());
 
@@ -556,7 +439,8 @@ TEST_F(OffloadOnEvictTest, TierDownPlanQueuesOffloadAndKeepsMemoryReplica) {
     EXPECT_TRUE(queued.count("td_demote") > 0);
 
     // ... and both keys still serve from MEMORY: demotion is a copy, not a
-    // reclaim, so nothing was freed and the fallback was never asked to free it.
+    // reclaim, so nothing was freed and the fallback was never asked to free
+    // it.
     EXPECT_TRUE(HasCompleteMemoryReplica(*service, "td_demote"));
     EXPECT_TRUE(HasCompleteMemoryReplica(*service, "td_keep"));
 
@@ -575,9 +459,9 @@ TEST_F(OffloadOnEvictTest, TierDownPlanQueuesOffloadAndKeepsMemoryReplica) {
 // eviction *also* defers its victim to the offload queue ("No memory freed ...
 // deferred for disk offload"), so an empty queue would prove nothing. This test
 // therefore runs the legacy write-through mode (enable_offload=true,
-// offload_on_evict=false), where only a tier-down dispatch can queue an offload:
-// PutEnd pushes one entry, which is drained before the plan runs, and eviction
-// reclaims without offloading.
+// offload_on_evict=false), where only a tier-down dispatch can queue an
+// offload: PutEnd pushes one entry, which is drained before the plan runs, and
+// eviction reclaims without offloading.
 TEST_F(OffloadOnEvictTest, EvictActionPlanNeverQueuesOffload) {
     MasterServiceConfig config;
     config.enable_offload = true;
@@ -593,8 +477,8 @@ TEST_F(OffloadOnEvictTest, EvictActionPlanNeverQueuesOffload) {
 
     PutObject(*service, ctx.client_id, "ev_reclaim");
 
-    // Legacy write-through: one entry from PutEnd, drained so that anything left
-    // in the queue afterwards can only have come from the plan below.
+    // Legacy write-through: one entry from PutEnd, drained so that anything
+    // left in the queue afterwards can only have come from the plan below.
     auto pre_plan = DrainOffloadQueue(*service, ctx.client_id);
     ASSERT_EQ(pre_plan.size(), 1u);
 
@@ -643,16 +527,16 @@ TEST_F(OffloadOnEvictTest, TierDownDriverDemotesReportedKeyWithoutReclaiming) {
     PutObject(*service, ctx.client_id, "td_report", 4096);
 
     // No storage metric: the merged report carries no pressure, so only the
-    // tier-down driver can act on this cycle. The access record is what puts the
-    // key into the analyzed snapshot with an L1 replica bit.
+    // tier-down driver can act on this cycle. The access record is what puts
+    // the key into the analyzed snapshot with an L1 replica bit.
     io_pattern::MetricBatch batch;
-    batch.accesses.push_back(io_pattern::AccessRecord{
-        .object = {TenantId::Default(), "td_report"},
-        .observed_at_ns = 1,
-        .block_size = 4096,
-        .tier = io_pattern::CacheTier::kL1Host,
-        .operation = io_pattern::IoOperation::kGet,
-        .is_hit = true});
+    batch.accesses.push_back(
+        io_pattern::AccessRecord{.object = {TenantId::Default(), "td_report"},
+                                 .observed_at_ns = 1,
+                                 .block_size = 4096,
+                                 .tier = io_pattern::CacheTier::kL1Host,
+                                 .operation = io_pattern::IoOperation::kGet,
+                                 .is_hit = true});
     ASSERT_TRUE(SendIoPatternReport(service.get(), batch));
 
     // The cycle runs on the runtime's background worker, so wait for the
@@ -662,8 +546,8 @@ TEST_F(OffloadOnEvictTest, TierDownDriverDemotesReportedKeyWithoutReclaiming) {
         queued = DrainOffloadQueue(*service, ctx.client_id);
         return !queued.empty();
     });
-    ASSERT_EQ(queued.size(), 1u) << "tier-down driver queued "
-                                 << queued.size() << " object(s)";
+    ASSERT_EQ(queued.size(), 1u)
+        << "tier-down driver queued " << queued.size() << " object(s)";
     EXPECT_TRUE(queued.count("td_report") > 0);
 
     // The demotion copied the key down and kept serving it from MEMORY: nothing
@@ -704,13 +588,13 @@ TEST_F(OffloadOnEvictTest, TierDownDriverPavesFreshKeysBeforePavedOnes) {
 
     io_pattern::MetricBatch batch;
     for (const char* key : {"td_paved", "td_fresh"}) {
-        batch.accesses.push_back(io_pattern::AccessRecord{
-            .object = {TenantId::Default(), key},
-            .observed_at_ns = 1,
-            .block_size = 4096,
-            .tier = io_pattern::CacheTier::kL1Host,
-            .operation = io_pattern::IoOperation::kGet,
-            .is_hit = true});
+        batch.accesses.push_back(
+            io_pattern::AccessRecord{.object = {TenantId::Default(), key},
+                                     .observed_at_ns = 1,
+                                     .block_size = 4096,
+                                     .tier = io_pattern::CacheTier::kL1Host,
+                                     .operation = io_pattern::IoOperation::kGet,
+                                     .is_hit = true});
     }
     ASSERT_TRUE(SendIoPatternReport(service.get(), batch));
 

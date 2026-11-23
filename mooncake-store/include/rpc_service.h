@@ -20,6 +20,7 @@ class CvmController;
 #include "kv_event/kv_event_publisher.h"
 #include "io_pattern/cfm_service.h"
 #include "segment.h"
+#include "gather_read_directory.h"
 #include "partition/vsegment_types.h"
 
 namespace mooncake {
@@ -28,6 +29,21 @@ namespace mooncake {
 class HttpMetadataServer;
 class WrappedMasterService {
    public:
+    store::GatherReadDirectory gather_directory;
+    void SetBatchOpLogTerminalCallback(
+        OrderedOpLogWriter::TerminalCallback callback);
+    void StopBatchOpLogWriter();
+    void StopHttpMetadataCleanup();
+    // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
+    // to normal operation, restore refused from here on", not "already
+    // reachable": the non-HA path and EmbeddedMaster both run
+    // MarkReadyForServing + ActivateServing before registering the RPC
+    // service, while the HA supervisor's ActivateServingState takes the
+    // Ready -> Serving edge after readiness is published, on a per-term
+    // instance that is destroyed rather than reused if publication fails.
+    void MarkReadyForServing();
+    void ActivateServing();
+    MasterService::RestoreLifecycleState GetRestoreLifecycleState() const;
     // Constructor with optional metadata-cleanup-on-timeout configuration.
     // - http_metadata_server: in-process pointer used when the HTTP metadata
     //   server is co-located in the master process (nullptr = not co-located).
@@ -44,11 +60,21 @@ class WrappedMasterService {
     tl::expected<bool, ErrorCode> ExistKey(
         const std::string& key, const std::string& tenant_id = "default");
 
+    // Point-in-time existence check: shares the ExistKey lookup path but
+    // grants no read lease, so a `true` result does not protect the object
+    // from eviction.
+    tl::expected<bool, ErrorCode> ProbeKey(
+        const std::string& key, const std::string& tenant_id = "default");
+
     tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
     CalcCacheStats();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,
+        const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<bool, ErrorCode>> BatchProbeKey(
+        const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
     tl::expected<
@@ -58,7 +84,8 @@ class WrappedMasterService {
 
     tl::expected<std::vector<std::string>, ErrorCode> BatchReplicaClear(
         const std::vector<std::string>& object_keys, const UUID& client_id,
-        const std::string& segment_name);
+        const std::string& segment_name,
+        const std::string& tenant_id = "default");
 
     tl::expected<
         std::unordered_map<std::string, std::vector<Replica::Descriptor>>,
@@ -114,12 +141,11 @@ class WrappedMasterService {
         const std::string& tenant_id = "default",
         const std::string& operation_id = "");
 
-    std::vector<tl::expected<PutStartResult, ErrorCode>>
-    BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
-                  const std::vector<uint64_t>& slice_lengths,
-                  const ReplicateConfig& config,
-                  const std::string& tenant_id = "default",
-                  uint64_t client_trace_id = 0);
+    std::vector<tl::expected<PutStartResult, ErrorCode>> BatchPutStart(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<uint64_t>& slice_lengths,
+        const ReplicateConfig& config, const std::string& tenant_id = "default",
+        uint64_t client_trace_id = 0);
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
@@ -134,21 +160,18 @@ class WrappedMasterService {
     tl::expected<PutStartResult, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
-        const std::string& tenant_id = "default",
-        uint64_t client_trace_id = 0);
+        const std::string& tenant_id = "default", uint64_t client_trace_id = 0);
 
     tl::expected<void, ErrorCode> UpsertEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default",
-        uint64_t client_trace_id = 0,
+        const std::string& tenant_id = "default", uint64_t client_trace_id = 0,
         const std::string& operation_id = "");
 
     tl::expected<void, ErrorCode> UpsertRevoke(
         const UUID& client_id, const std::string& key,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default",
-        uint64_t client_trace_id = 0,
+        const std::string& tenant_id = "default", uint64_t client_trace_id = 0,
         const std::string& operation_id = "");
 
     std::vector<tl::expected<PutStartResult, ErrorCode>> BatchUpsertStart(
@@ -175,6 +198,10 @@ class WrappedMasterService {
 
     long RemoveAll(bool force = false,
                    const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
+        const std::vector<std::string>& keys, uint64_t ttl_ms,
+        const std::string& tenant_id = "default");
 
     std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<std::string>& keys, bool force = false,
@@ -216,6 +243,8 @@ class WrappedMasterService {
 
     tl::expected<std::string, ErrorCode> ServiceReady();
 
+    [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
+
     tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>
     ListTenantQuotaSnapshots();
     tl::expected<TenantQuotaSnapshot, ErrorCode> GetTenantQuotaSnapshot(
@@ -239,7 +268,8 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID& client_id,
                                                         bool enable_offloading);
 
-    tl::expected<void, ErrorCode> UnmountLocalDiskSegment(const UUID& client_id);
+    tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
+        const UUID& client_id);
 
     /**
      * @brief 被动坏端点上报（方案二被动层）：client 传输失败后上报目标
@@ -271,6 +301,15 @@ class WrappedMasterService {
     tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
     PromotionObjectHeartbeat(const UUID& client_id);
 
+    // SSD prefetch RPC. Registers a promotion task without the
+    // promotion-on-hit admission gates and without the holder's heartbeat
+    // mailbox; the caller drives the execution chain itself. Best-effort:
+    // PROMOTION_ALREADY_EXISTS is a normal "skip" outcome. Additive RPC —
+    // older masters reject it and prefetch degrades to a no-op.
+    tl::expected<void, ErrorCode> RegisterPrefetchTask(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id);
+
     tl::expected<PromotionAllocStartResponse, ErrorCode> PromotionAllocStart(
         const UUID& client_id, const std::string& key,
         const std::string& tenant_id, uint64_t size,
@@ -284,6 +323,11 @@ class WrappedMasterService {
         const UUID& client_id, const std::string& key,
         const std::string& tenant_id);
 
+    // Admin-only, grow-only DFS capacity management. Existing placements remain
+    // valid.
+    tl::expected<int, ErrorCode> GetDfsShardCount() const;
+    tl::expected<int, ErrorCode> ExpandDfsShards(int shard_count);
+
     tl::expected<UUID, ErrorCode> CreateDrainJob(
         const CreateDrainJobRequest& request);
 
@@ -295,19 +339,68 @@ class WrappedMasterService {
         const std::string& segment_name);
     tl::expected<SegmentStatus, ErrorCode> QuerySegmentStatusById(
         const UUID& segment_id);
+    tl::expected<void, ErrorCode> SetSegmentStatus(
+        const std::string& segment_name, SegmentStatus status);
+
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
+        const BeginWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
+        const CommitWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> AbortWeightImport(
+        const AbortWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionView> GetWeightRevision(
+        const GetWeightRevisionRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<ListWeightRevisionsResponse>
+    ListWeightRevisions(const ListWeightRevisionsRequest& request,
+                        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
+        const AcquireWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionLease> RenewWeightRevisionLease(
+        const RenewWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<void> ReleaseWeightRevisionLease(
+        const ReleaseWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightResidencyOperation>
+    StartWeightResidencyOperation(
+        const StartWeightResidencyOperationRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightResidencyOperation> QueryWeightOperation(
+        const QueryWeightOperationRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> DeleteWeightRevision(
+        const DeleteWeightRevisionRequest& request,
+        const std::string& tenant_id = "default");
 
     // Internal method called by supervisor during promotion; NOT an RPC
     // endpoint.
-    void RestoreFromStandby(const std::vector<StandbyObjectEntry>& objects,
-                            uint64_t initial_oplog_sequence_id,
-                            const std::vector<StandbySegmentInfo>& segments,
-                            const std::vector<
-                                vsegment::PartitionVSegmentSnapshot>&
-                                vsegment_partitions = {});
-
+    tl::expected<void, ErrorCode> RestoreFromStandby(
+        const std::vector<StandbyObjectEntry>& objects,
+        uint64_t initial_oplog_sequence_id,
+        const std::vector<StandbySegmentInfo>& segments,
+        const WeightMetadataSnapshot& weight_metadata = {},
+        const std::vector<vsegment::PartitionVSegmentSnapshot>&
+            vsegment_partitions = {});
+    // Copies objects out of the handoff; the caller keeps ownership.
+    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
+        const BatchOpLogPromotionHandoff& handoff,
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
+    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
+        const StandbyMetadataStore& metadata_store,
+        DurablePrefix applied_cursor,
+        const std::vector<StandbySegmentInfo>& segments,
+        ReplicaID max_replica_id,
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects,
+        const std::vector<vsegment::PartitionVSegmentSnapshot>&
+            vsegment_partitions = {});
     // 同身份重启失忆自愈（缺陷3修复）：无 PromotionContext 时从本机
     // OpLog 流自恢复。Internal（supervisor 调用），NOT an RPC endpoint.
-    bool TrySelfRecoverFromOpLog();
+    tl::expected<bool, ErrorCode> TrySelfRecoverFromOpLog();
 
     // 环互备领养物化（互备 1.4）：supervisor RingStandbyRuntime 在
     // ring-adopt staging 期间的编排入口，三态语义见
@@ -360,12 +453,14 @@ class WrappedMasterService {
     InterMasterAllocateReplicas(
         const std::string& tenant_id, const std::string& key,
         uint64_t slice_length, uint64_t replica_num,
-        const std::vector<std::string>& preferred_segments);
+        const std::vector<std::string>& preferred_segments,
+        uint64_t allocation_token);
 
     // Frees the keepalive entry (and thus the handles) previously created
     // by InterMasterAllocateReplicas. Returns true when an entry existed.
     tl::expected<bool, ErrorCode> InterMasterFreeReplicas(
-        const std::string& tenant_id, const std::string& key);
+        const std::string& tenant_id, const std::string& key,
+        uint64_t allocation_token);
 
     // Inter-master read forwarding (CVM plan B): local GetReplicaList /
     // BatchGetReplicaList query for a forwarding peer. These do NOT
@@ -380,10 +475,10 @@ class WrappedMasterService {
 
     // Inter-master write forwarding (model B): relays a FULL PutStart to the
     // slot-owning submaster so it allocates + writes metadata locally.
-    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> InterMasterPutStart(
-        const UUID& client_id, const std::string& key,
-        const std::string& tenant_id, uint64_t slice_length,
-        const ReplicateConfig& config);
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+    InterMasterPutStart(const UUID& client_id, const std::string& key,
+                        const std::string& tenant_id, uint64_t slice_length,
+                        const ReplicateConfig& config);
 
     // Upsert variant of InterMasterPutStart (owner overwrites-if-exists).
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -407,7 +502,7 @@ class WrappedMasterService {
     // ----- 段级批量迁移（§16.19.2，P4 reshard）-----
 
     // 源侧批量导出：[first_slot, last_slot] 闭区间内所有 slot 的元数据快照
-    //（staged 优先，缺失时即时构建——kMigrating 冻结写后快照稳定）。幂等：
+    // （staged 优先，缺失时即时构建——kMigrating 冻结写后快照稳定）。幂等：
     // ack 前源不清数据，重复拉取返回相同内容。
     tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
     InterMasterExportSlotBatch(uint16_t first_slot, uint16_t last_slot,
@@ -423,7 +518,7 @@ class WrappedMasterService {
                                     const std::string& requester_master_id);
 
     // 段级 ack：目标安装完成后通知源删除区间内全部本地元数据
-    //（DropSlotMetadataRange）。源未观察到归属已切走时返回
+    // （DropSlotMetadataRange）。源未观察到归属已切走时返回
     // SLOT_MIGRATING（目标稍后重试，重发无损）。
     tl::expected<bool, ErrorCode> InterMasterAckSlotRangeImported(
         uint16_t first_slot, uint16_t last_slot,
@@ -451,13 +546,28 @@ class WrappedMasterService {
         const std::string& tenant_id, const std::string& src_segment,
         const std::vector<std::string>& tgt_segments);
 
+    tl::expected<CopyStartResponse, ErrorCode> DynamicReplicaCopyStart(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id, const std::string& src_segment,
+        const std::vector<std::string>& tgt_segments,
+        const UUID& dynamic_replication_lease_id,
+        uint64_t dynamic_replication_version_epoch);
+
     tl::expected<void, ErrorCode> CopyEnd(const UUID& client_id,
                                           const std::string& key,
                                           const std::string& tenant_id);
+    tl::expected<void, ErrorCode> DynamicReplicaCopyEnd(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id, const UUID& dynamic_replication_lease_id,
+        uint64_t dynamic_replication_version_epoch);
 
     tl::expected<void, ErrorCode> CopyRevoke(const UUID& client_id,
                                              const std::string& key,
                                              const std::string& tenant_id);
+    tl::expected<void, ErrorCode> DynamicReplicaCopyRevoke(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id, const UUID& dynamic_replication_lease_id,
+        uint64_t dynamic_replication_version_epoch);
 
     tl::expected<MoveStartResponse, ErrorCode> MoveStart(
         const UUID& client_id, const std::string& key,
@@ -477,6 +587,14 @@ class WrappedMasterService {
                                                    const std::string& tenant_id,
                                                    ReplicaType replica_type);
 
+    // Conditional variant: evicts only when the current record still carries
+    // the replica id the caller failed on. Returns false when the replica was
+    // replaced in the meantime; the replacement is left untouched.
+    tl::expected<bool, ErrorCode> EvictDiskReplicaIfCurrent(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id, ReplicaType replica_type,
+        ReplicaID expected_replica_id);
+
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
@@ -491,7 +609,13 @@ class WrappedMasterService {
     io_pattern::CfmRpcService cfm_rpc_service_;
 };
 
+class RpcWorkerPool;
+
+// With a worker pool, every handler except Ping and ServiceReady runs on its
+// worker threads; those two stay on the io threads, which the pool keeps
+// free. Without one, every handler runs inline on the io threads.
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
-                        mooncake::WrappedMasterService& wrapped_master_service);
+                        mooncake::WrappedMasterService& wrapped_master_service,
+                        RpcWorkerPool* worker_pool = nullptr);
 
 }  // namespace mooncake

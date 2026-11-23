@@ -16,7 +16,6 @@ namespace ha {
 using ClusterNamespace = std::string;
 using OwnerToken = std::string;
 using OpLogSequenceId = uint64_t;
-using SnapshotId = std::string;
 
 enum class HABackendType {
     UNKNOWN = 0,
@@ -39,6 +38,18 @@ inline std::string HABackendTypeToString(HABackendType type) {
     return "unknown";
 }
 
+inline bool HaBackendSupportsOpLog(HABackendType type) {
+    switch (type) {
+        case HABackendType::ETCD:
+        case HABackendType::REDIS:
+            return true;
+        case HABackendType::UNKNOWN:
+        case HABackendType::K8S:
+            return false;
+    }
+    return false;
+}
+
 inline std::optional<HABackendType> ParseHABackendType(std::string_view type) {
     if (type == "etcd") {
         return HABackendType::ETCD;
@@ -50,6 +61,11 @@ inline std::optional<HABackendType> ParseHABackendType(std::string_view type) {
         return HABackendType::K8S;
     }
     return std::nullopt;
+}
+
+inline bool HaBackendSupportsOpLog(std::string_view type) {
+    const auto parsed = ParseHABackendType(type);
+    return parsed.has_value() && HaBackendSupportsOpLog(parsed.value());
 }
 
 inline ErrorCode ValidateHABackendAvailability(HABackendType type) {
@@ -83,9 +99,13 @@ struct HABackendSpec {
     HABackendType type = HABackendType::UNKNOWN;
     std::string connstring;
     ClusterNamespace cluster_namespace;
-    // TTL in seconds for the master-view lease.  Controls how fast
-    // a standby detects a dead primary and initiates failover.
-    int64_t master_view_lease_ttl_sec = 3;
+    // Leadership lease TTL in seconds. Currently honored by the etcd backend.
+    int64_t leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
+    // TTL in seconds for the master-view lease (redis/k8s backends). Controls
+    // how fast a standby detects a dead primary. Alias of
+    // leader_lease_ttl_sec: the supervisor fills both from
+    // --ha_leader_lease_ttl_sec unless --master_view_lease_ttl_sec is set.
+    int64_t master_view_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
 };
 
 struct MasterView {
@@ -101,6 +121,34 @@ struct MasterSource {
 };
 
 using MasterSources = std::vector<MasterSource>;
+
+// OpLog source namespace written by a producer. CVM deployments (etcd HA
+// with a cluster id and master id) partition the OpLog per master whatever
+// the submaster count, so a new owner can take over a dead master's stream
+// by master id. Non-CVM single-leader HA keeps the unpartitioned layout that
+// batch snapshots and compaction require. Producer and standby must both
+// derive the namespace through this function.
+inline std::string OpLogSourceId(const std::string& master_id,
+                                 bool per_master_streams) {
+    return per_master_streams ? master_id : std::string();
+}
+
+// Replay source set for a single-leader standby: the observed leader on the
+// unpartitioned stream. Empty when no leader is known.
+inline MasterSources SingleLeaderSources(
+    const std::optional<MasterView>& leader_view) {
+    if (!leader_view || leader_view->leader_address.empty()) {
+        return {};
+    }
+    return {MasterSource{std::string(), leader_view->leader_address}};
+}
+
+// True for the single-leader layout (one unpartitioned source). Batch
+// OpLog snapshots and compaction are only supported in this mode; multi-
+// source standbys replay every source from the beginning.
+inline bool IsUnpartitionedSingleSource(const MasterSources& sources) {
+    return sources.size() == 1 && sources.front().master_id.empty();
+}
 
 struct LeadershipSession {
     MasterView view;
@@ -205,15 +253,6 @@ struct OpLogPollResult {
     std::vector<OpLogRecord> records;
     OpLogSequenceId next_seq = 0;
     bool timed_out = false;
-};
-
-struct SnapshotDescriptor {
-    SnapshotId snapshot_id;
-    OpLogSequenceId last_included_seq = 0;
-    ViewVersionId producer_view_version = 0;
-    std::string manifest_key;
-    std::string object_prefix;
-    int64_t created_at_ms = 0;
 };
 
 }  // namespace ha

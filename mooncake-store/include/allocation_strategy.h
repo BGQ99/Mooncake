@@ -2,19 +2,26 @@
 
 #include <algorithm>
 #include <memory>
-#include <string>
+#include <optional>
 #include <set>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #include <iterator>
 #include <time.h>
 #include <ylt/util/tl/expected.hpp>
 
-#include "allocator.h"  // Contains BufferAllocator declaration
+#include "segment_allocator_registration.h"
 #include "replica.h"
 #include "types.h"
 #include "random.h"
 
 namespace mooncake {
+
+class LocalSsdManager;
+class ScopedAllocatorAccess;
+class ScopedSegmentAccess;
 
 /**
  * @brief A container for managing valid allocators.
@@ -27,6 +34,14 @@ class AllocatorManager {
    public:
     AllocatorManager() = default;
     ~AllocatorManager() = default;
+
+    // Request-local preference on the existing allocator snapshot.
+    void SetHcaAffinity(std::vector<std::string> names) {
+        preferred_hcas_ = std::move(names);
+    }
+    const std::vector<std::string>& GetHcaAffinity() const {
+        return preferred_hcas_;
+    }
 
     // Copy-construct disallowed.
     AllocatorManager(const AllocatorManager&) = delete;
@@ -41,12 +56,21 @@ class AllocatorManager {
      * @param name the name of the segment
      * @param allocator the buffer allocator to add for the segment
      */
-    void addAllocator(const std::string& name,
-                      const std::shared_ptr<BufferAllocatorBase>& allocator) {
-        if (!allocators_.contains(name)) {
-            names_.push_back(name);
-        }
-        allocators_[name].push_back(allocator);
+    std::shared_ptr<SegmentAllocatorRegistration> addAllocator(
+        const std::string& name,
+        const std::shared_ptr<BufferAllocatorBase>& allocator) {
+        return addAllocator(name, allocator, nullptr);
+    }
+
+    std::shared_ptr<SegmentAllocatorRegistration> addAllocator(
+        const std::string& name,
+        const std::shared_ptr<BufferAllocatorBase>& allocator,
+        ClientSessionSharedPtr owner_session) {
+        auto registration = std::shared_ptr<SegmentAllocatorRegistration>(
+            new SegmentAllocatorRegistration(
+                allocator, SegmentLifetime(std::move(owner_session))));
+        addRegistration(name, registration);
+        return registration;
     }
 
     /**
@@ -54,29 +78,26 @@ class AllocatorManager {
      *        also removes the name if there are no allocators after the
      *        removal.
      * @param name the name of the segment
-     * @param allocator the buffer allocator to remove from the segment
-     * @return true if the allocator is removed, false if the allocator does
-     *         not exist
+     * @param registration the allocator registration to remove
+     * @return true if the registration is removed, false if it does not exist
      */
     bool removeAllocator(
         const std::string& name,
-        const std::shared_ptr<BufferAllocatorBase>& allocator) {
+        const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
         auto it = allocators_.find(name);
         if (it == allocators_.end()) {
             return false;
         }
 
-        // Try removing the allocator.
-        bool allocator_removed = false;
-        auto alloc_it =
-            std::find(it->second.begin(), it->second.end(), allocator);
-        if (alloc_it != it->second.end()) {
-            it->second.erase(alloc_it);
-            allocator_removed = true;
+        bool registration_removed = false;
+        auto registration_it =
+            std::find(it->second.begin(), it->second.end(), registration);
+        if (registration_it != it->second.end()) {
+            it->second.erase(registration_it);
+            registration_removed = true;
         }
 
         if (it->second.empty()) {
-            // If there is no allocator left, remove the name too.
             allocators_.erase(name);
             auto name_it = std::find(names_.begin(), names_.end(), name);
             if (name_it != names_.end()) {
@@ -85,17 +106,20 @@ class AllocatorManager {
             }
         }
 
-        return allocator_removed;
+        return registration_removed;
     }
 
-    struct Replacement {
+    struct RegistrationReplacement {
         std::string name;
-        std::shared_ptr<BufferAllocatorBase> expected;
-        std::shared_ptr<BufferAllocatorBase> replacement;
+        std::shared_ptr<SegmentAllocatorRegistration> expected;
+        std::shared_ptr<SegmentAllocatorRegistration> replacement;
     };
 
-    bool replaceAllocators(const std::vector<Replacement>& replacements) {
-        std::vector<decltype(allocators_)::mapped_type::iterator> targets;
+    bool replaceRegistrations(
+        const std::vector<RegistrationReplacement>& replacements) {
+        // Slot addresses remain stable: validation never resizes the per-name
+        // vectors, and commit only overwrites their elements.
+        std::vector<std::shared_ptr<SegmentAllocatorRegistration>*> targets;
         targets.reserve(replacements.size());
         for (const auto& replacement : replacements) {
             auto it = allocators_.find(replacement.name);
@@ -107,12 +131,36 @@ class AllocatorManager {
             if (target == it->second.end()) {
                 return false;
             }
-            targets.push_back(target);
+            auto* slot = std::addressof(*target);
+            if (std::find(targets.begin(), targets.end(), slot) !=
+                targets.end()) {
+                return false;
+            }
+            targets.push_back(slot);
         }
         for (size_t i = 0; i < replacements.size(); ++i) {
             *targets[i] = replacements[i].replacement;
         }
         return true;
+    }
+
+    AllocatorManager Snapshot(
+        const std::unordered_map<std::string, UUID>* owners = nullptr) const {
+        AllocatorManager snapshot;
+        snapshot.names_ = names_;
+        snapshot.allocators_ = allocators_;
+        if (owners) {
+            snapshot.owner_by_name_ = *owners;
+        }
+        return snapshot;
+    }
+
+    [[nodiscard]] std::optional<UUID> GetOwnerClientId(
+        const std::string& name) const {
+        const auto owner = owner_by_name_.find(name);
+        return owner == owner_by_name_.end()
+                   ? std::nullopt
+                   : std::optional<UUID>(owner->second);
     }
 
     /**
@@ -122,12 +170,33 @@ class AllocatorManager {
      */
     const std::vector<std::string>& getNames() const { return names_; }
 
+    // A segment is serving while any of its registrations is.
+    [[nodiscard]] bool isServing(const std::string& name) const {
+        const auto it = allocators_.find(name);
+        return it != allocators_.end() &&
+               std::any_of(it->second.begin(), it->second.end(),
+                           [](const auto& registration) {
+                               return registration->IsAllocatable();
+                           });
+    }
+
+    [[nodiscard]] std::vector<std::string> getServingNames() const {
+        std::vector<std::string> serving_names;
+        serving_names.reserve(names_.size());
+        for (const auto& name : names_) {
+            if (isServing(name)) {
+                serving_names.push_back(name);
+            }
+        }
+        return serving_names;
+    }
+
     /**
-     * @brief Get allocators belongs to the given segment name.
-     * @return a vector of allocators belongs to the given segment name
+     * @brief Get allocator registrations belonging to the given segment name.
+     * @return a vector of registrations belonging to the segment name
      */
-    const std::vector<std::shared_ptr<BufferAllocatorBase>>* getAllocators(
-        const std::string& name) const {
+    const std::vector<std::shared_ptr<SegmentAllocatorRegistration>>*
+    getAllocators(const std::string& name) const {
         auto it = allocators_.find(name);
         if (it != allocators_.end()) {
             return &it->second;
@@ -137,21 +206,24 @@ class AllocatorManager {
     }
 
    private:
+    void addRegistration(
+        const std::string& name,
+        const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
+        if (!allocators_.contains(name)) {
+            names_.push_back(name);
+        }
+        allocators_[name].push_back(registration);
+    }
+
     // Name array for randomly picking allocators.
     std::vector<std::string> names_;
-    // Segment name to allocators mapping.
-    std::unordered_map<std::string,
-                       std::vector<std::shared_ptr<BufferAllocatorBase>>>
+    // Segment name to allocator registrations mapping.
+    std::unordered_map<
+        std::string, std::vector<std::shared_ptr<SegmentAllocatorRegistration>>>
         allocators_;
-    friend class SegmentSerializer;  // for fork serialize
-};
-
-class SsdMetricsProvider {
-   public:
-    virtual ~SsdMetricsProvider() = default;
-    virtual int64_t getSsdTotalCapacity(
-        const std::string& segment_name) const = 0;
-    virtual int64_t getSsdUsedBytes(const std::string& segment_name) const = 0;
+    std::unordered_map<std::string, UUID> owner_by_name_;
+    std::vector<std::string> preferred_hcas_;
+    friend class ScopedSegmentAccess;
 };
 
 /**
@@ -202,16 +274,13 @@ class AllocationStrategy {
         const ReplicaType replica_type = ReplicaType::MEMORY) = 0;
 
     virtual tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& allocator_manager, const size_t slice_length,
-        const size_t replica_num,
-        const std::vector<std::string>& preferred_segments,
-        const std::set<std::string>& excluded_segments,
-        const ReplicaType replica_type,
-        const SsdMetricsProvider* ssd_provider) {
-        (void)ssd_provider;
-        return Allocate(allocator_manager, slice_length, replica_num,
-                        preferred_segments, excluded_segments, replica_type);
-    }
+        const ScopedAllocatorAccess& placement, const size_t slice_length,
+        const size_t replica_num = 1,
+        const std::vector<std::string>& preferred_segments =
+            std::vector<std::string>(),
+        const std::set<std::string>& excluded_segments =
+            std::set<std::string>(),
+        const ReplicaType replica_type = ReplicaType::MEMORY);
 
     /**
      * @brief Allocate one replica from the specified segment.
@@ -313,29 +382,32 @@ class RandomAllocationStrategy : public AllocationStrategy {
         }
 
         // If replica_num is not satisfied, allocate the remaining replicas
-        // randomly.
-        size_t start_idx = randomIndex(names.size());
-
-        const size_t max_retry = std::min(kMaxRetryLimit, names.size());
+        // randomly. Non-serving segments are skipped here instead of building
+        // the serving list, which would check every segment per allocation;
+        // they do not count toward the retry limit.
+        const size_t start_idx = randomStartIndex(allocator_manager, names);
         size_t try_count = 0;
 
-        while (replicas.size() < replica_num && try_count < max_retry) {
-            auto index = start_idx % names.size();
-            start_idx++;
+        for (size_t i = 0; i < names.size() && replicas.size() < replica_num &&
+                           try_count < kMaxRetryLimit;
+             ++i) {
+            const auto& name = names[(start_idx + i) % names.size()];
+            if (!allocator_manager.isServing(name)) {
+                continue;
+            }
             try_count++;
 
             // Skip excluded and used segments
-            if (excluded_segments.contains(names[index]) ||
-                used_segments.contains(names[index])) {
+            if (excluded_segments.contains(name) ||
+                used_segments.contains(name)) {
                 continue;
             }
 
-            auto buffer =
-                allocateSingle(allocator_manager, names[index], slice_length);
+            auto buffer = allocateSingle(allocator_manager, name, slice_length);
             if (buffer) {
                 replicas.emplace_back(std::move(buffer),
                                       ReplicaStatus::PROCESSING, replica_type);
-                // Nit: no need to insert names[index] into used_segments here
+                // Nit: no need to insert name into used_segments here
                 // because we only traverse all names once, thus there is no
                 // chance to try allocating from a segment for the second time.
             }
@@ -381,47 +453,182 @@ class RandomAllocationStrategy : public AllocationStrategy {
         const auto num_segs = allocators->size();
         if (num_segs == 1) {
             // Fast path for single segment
-            return (*allocators)[0]->allocate(slice_length);
+            return (*allocators)[0]->Allocate(slice_length);
         }
 
         // Randomly select a start point to distribute
         // allocations across all segments
         // Select a start segment to place the replica.
         size_t seg_offset = randomIndex(num_segs);
-        for (size_t i = 0; i < num_segs; i++) {  // only allocate one replica
-            auto& allocator = (*allocators)[(i + seg_offset) % num_segs];
-            if (auto buffer = allocator->allocate(slice_length)) {
-                return buffer;
+        const auto& preferred_hca_names = allocator_manager.GetHcaAffinity();
+        const int tiers = preferred_hca_names.empty() ? 1 : 3;
+        for (int tier = 0; tier < tiers; ++tier) {
+            for (size_t i = 0; i < num_segs; ++i) {
+                const auto& registration =
+                    (*allocators)[(i + seg_offset) % num_segs];
+                if (!preferred_hca_names.empty()) {
+                    const auto& allocator = registration->GetAllocator();
+                    if (HcaAffinityTier(
+                            allocator ? allocator->GetLocalityHandle().get()
+                                      : nullptr,
+                            preferred_hca_names) != tier) {
+                        continue;
+                    }
+                }
+                if (auto buffer = registration->Allocate(slice_length)) {
+                    return buffer;
+                }
             }
         }
 
         return nullptr;
     }
 
+   protected:
+    // Draws again on a non-serving segment, so the serving segment right after
+    // a run of them is not more likely to come first.
+    static size_t randomStartIndex(const AllocatorManager& allocator_manager,
+                                   const std::vector<std::string>& names) {
+        size_t start_idx = randomIndex(names.size());
+        for (int draw = 0; draw < kMaxStartDraws &&
+                           !allocator_manager.isServing(names[start_idx]);
+             ++draw) {
+            start_idx = randomIndex(names.size());
+        }
+        return start_idx;
+    }
+
    private:
     static constexpr size_t kMaxRetryLimit = 100;
+    static constexpr int kMaxStartDraws = 16;
 };
 
 /**
- * @brief Free-ratio-first allocation strategy.
+ * @brief Shared sampled-and-ranked placement algorithm.
  *
- * For each allocation of N replicas:
- * 1. Randomly sample min(2N, total) candidate segments from the eligible pool
- * 2. Query each candidate's free space, sort descending, pick the top N
- * 3. Try to allocate from these top-N segments
- * 4. If insufficient replicas are allocated, fallback to the base Random
- *    strategy for the remaining replicas
- *
- * This achieves near-optimal load balancing with low overhead:
- * - Sampling 2N is O(N), sorting 2N is O(N log N) — both small since N
- *   (replica count) is typically 1–3.
- * - New empty segments naturally win the comparison, getting filled quickly.
- * - Thread-safe: uses thread_local state for sampling, no shared mutable data.
+ * Derived strategies provide only the score for each candidate segment.
  */
-class FreeRatioFirstAllocationStrategy : public RandomAllocationStrategy {
-   public:
-    FreeRatioFirstAllocationStrategy() = default;
+class RankedAllocationStrategy : public RandomAllocationStrategy {
+   protected:
+    template <typename ScoreFn>
+    tl::expected<std::vector<Replica>, ErrorCode> AllocateRanked(
+        const AllocatorManager& allocator_manager, const size_t slice_length,
+        const size_t replica_num,
+        const std::vector<std::string>& preferred_segments,
+        const std::set<std::string>& excluded_segments,
+        const ReplicaType replica_type, ScoreFn&& score) {
+        if (slice_length == 0 || replica_num == 0) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
 
+        const auto& names = allocator_manager.getNames();
+        if (names.empty()) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+
+        std::vector<Replica> replicas;
+        replicas.reserve(replica_num);
+        std::set<std::string> used_segments;
+
+        for (const auto& preferred_segment : preferred_segments) {
+            if (excluded_segments.contains(preferred_segment) ||
+                used_segments.contains(preferred_segment)) {
+                continue;
+            }
+            auto buffer = allocateSingle(allocator_manager, preferred_segment,
+                                         slice_length);
+            if (buffer) {
+                replicas.emplace_back(std::move(buffer),
+                                      ReplicaStatus::PROCESSING, replica_type);
+                used_segments.insert(preferred_segment);
+                if (replicas.size() == replica_num) {
+                    return replicas;
+                }
+            }
+        }
+
+        const size_t remaining = replica_num - replicas.size();
+        const size_t sample_count = kCandidateMultiplier * remaining;
+        const size_t start_idx = randomStartIndex(allocator_manager, names);
+
+        struct Candidate {
+            size_t name_idx;
+            double score;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(std::min(sample_count, names.size()));
+        size_t sampled = 0;
+        // Non-serving segments do not take a sample slot.
+        for (size_t i = 0; i < names.size() && sampled < sample_count; ++i) {
+            const size_t idx = (start_idx + i) % names.size();
+            const auto& name = names[idx];
+            if (!allocator_manager.isServing(name)) {
+                continue;
+            }
+            ++sampled;
+            if (excluded_segments.contains(name) ||
+                used_segments.contains(name)) {
+                continue;
+            }
+            candidates.push_back({idx, score(name)});
+        }
+
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Candidate& lhs, const Candidate& rhs) {
+                      return lhs.score > rhs.score;
+                  });
+        for (const auto& candidate : candidates) {
+            if (replicas.size() >= replica_num) {
+                break;
+            }
+            const auto& name = names[candidate.name_idx];
+            auto buffer = allocateSingle(allocator_manager, name, slice_length);
+            if (buffer) {
+                replicas.emplace_back(std::move(buffer),
+                                      ReplicaStatus::PROCESSING, replica_type);
+                used_segments.insert(name);
+            }
+        }
+
+        if (replicas.size() >= replica_num) {
+            return replicas;
+        }
+
+        const size_t fallback_idx = randomIndex(names.size());
+        size_t try_count = 0;
+        for (size_t i = 0; i < names.size() && replicas.size() < replica_num &&
+                           try_count < kMaxRetryLimit;
+             ++i) {
+            const auto& name = names[(fallback_idx + i) % names.size()];
+            if (!allocator_manager.isServing(name)) {
+                continue;
+            }
+            ++try_count;
+            if (excluded_segments.contains(name) ||
+                used_segments.contains(name)) {
+                continue;
+            }
+            auto buffer = allocateSingle(allocator_manager, name, slice_length);
+            if (buffer) {
+                replicas.emplace_back(std::move(buffer),
+                                      ReplicaStatus::PROCESSING, replica_type);
+                used_segments.insert(name);
+            }
+        }
+
+        if (replicas.empty()) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        return replicas;
+    }
+
+   private:
+    static constexpr size_t kMaxRetryLimit = 100;
+    static constexpr size_t kCandidateMultiplier = 6;
+};
+
+class FreeRatioFirstAllocationStrategy final : public RankedAllocationStrategy {
+   public:
     tl::expected<std::vector<Replica>, ErrorCode> Allocate(
         const AllocatorManager& allocator_manager, const size_t slice_length,
         const size_t replica_num = 1,
@@ -430,289 +637,72 @@ class FreeRatioFirstAllocationStrategy : public RandomAllocationStrategy {
         const std::set<std::string>& excluded_segments =
             std::set<std::string>(),
         const ReplicaType replica_type = ReplicaType::MEMORY) override {
-        if (slice_length == 0 || replica_num == 0) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-
-        const auto& names = allocator_manager.getNames();
-        if (names.empty()) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-
-        std::vector<Replica> replicas;
-        replicas.reserve(replica_num);
-        std::set<std::string> used_segments;
-
-        // --- Handle preferred segments first (same as Random) ---
-        for (const auto& preferred_segment : preferred_segments) {
-            if (excluded_segments.contains(preferred_segment) ||
-                used_segments.contains(preferred_segment)) {
-                continue;
-            }
-
-            auto buffer = allocateSingle(allocator_manager, preferred_segment,
-                                         slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(preferred_segment);
-                if (replicas.size() == replica_num) {
-                    return replicas;
-                }
-            }
-        }
-
-        const size_t remaining = replica_num - replicas.size();
-
-        // --- Sample candidates: pick a random start, take 6*remaining
-        // consecutive segments, then sort by free space ---
-        size_t sample_count =
-            std::min(kCandidateMultiplier * remaining, names.size());
-
-        size_t start_idx = randomIndex(names.size());
-
-        struct Candidate {
-            size_t name_idx;
-            double free_ratio;  // free_bytes / capacity
-        };
-        std::vector<Candidate> candidates;
-        candidates.reserve(sample_count);
-
-        for (size_t i = 0; i < sample_count; ++i) {
-            size_t idx = (start_idx + i) % names.size();
-            double free_ratio =
-                getSegmentFreeRatio(allocator_manager, names[idx]);
-            candidates.push_back({idx, free_ratio});
-        }
-
-        // Sort by free space ratio descending
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.free_ratio > b.free_ratio;
-                  });
-
-        // Try to allocate from top candidates, skip excluded/used segments
-        for (const auto& candidate : candidates) {
-            if (replicas.size() >= replica_num) {
-                break;
-            }
-
-            const auto& name = names[candidate.name_idx];
-
-            // Skip excluded and used segments
-            if (excluded_segments.contains(name) ||
-                used_segments.contains(name)) {
-                continue;
-            }
-
-            auto buffer = allocateSingle(allocator_manager, name, slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(name);
-            }
-        }
-
-        if (replicas.size() >= replica_num) {
-            return replicas;
-        }
-
-        // --- Fallback: Random allocation for any remaining replicas ---
-        size_t fallback_idx = randomIndex(names.size());
-        const size_t max_retry = std::min(kMaxRetryLimit, names.size());
-        size_t try_count = 0;
-
-        while (replicas.size() < replica_num && try_count < max_retry) {
-            auto index = fallback_idx % names.size();
-            fallback_idx++;
-            try_count++;
-
-            // Skip excluded and used segments
-            if (excluded_segments.contains(names[index]) ||
-                used_segments.contains(names[index])) {
-                continue;
-            }
-
-            auto buffer =
-                allocateSingle(allocator_manager, names[index], slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(names[index]);
-            }
-        }
-
-        if (replicas.empty()) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-        return replicas;
+        return AllocateRanked(
+            allocator_manager, slice_length, replica_num, preferred_segments,
+            excluded_segments, replica_type, [&](const std::string& name) {
+                return GetSegmentFreeRatio(allocator_manager, name);
+            });
     }
 
    private:
-    static constexpr size_t kMaxRetryLimit = 100;
-    static constexpr size_t kCandidateMultiplier = 6;
-
-    double getSegmentFreeRatio(const AllocatorManager& allocator_manager,
-                               const std::string& name) {
-        auto allocators = allocator_manager.getAllocators(name);
-        if (!allocators || allocators->empty()) return 0.0;
+    static double GetSegmentFreeRatio(const AllocatorManager& allocator_manager,
+                                      const std::string& name) {
+        const auto* allocators = allocator_manager.getAllocators(name);
+        if (!allocators || allocators->empty()) {
+            return 0.0;
+        }
 
         uint64_t total_capacity = 0;
         uint64_t total_free = 0;
-        for (const auto& alloc : *allocators) {
-            if (!alloc) continue;
-            auto cap = static_cast<uint64_t>(alloc->capacity());
-            total_capacity += cap;
-            total_free += cap - static_cast<uint64_t>(alloc->size());
+        for (const auto& registration : *allocators) {
+            if (!registration->IsAllocatable()) {
+                continue;
+            }
+            const auto& buffer_allocator = registration->GetAllocator();
+            if (!buffer_allocator) {
+                continue;
+            }
+            const auto capacity =
+                static_cast<uint64_t>(buffer_allocator->capacity());
+            total_capacity += capacity;
+            total_free +=
+                capacity - static_cast<uint64_t>(buffer_allocator->size());
         }
-
-        if (total_capacity == 0) return 0.0;
+        if (total_capacity == 0) {
+            return 0.0;
+        }
         return static_cast<double>(total_free) /
                static_cast<double>(total_capacity);
     }
 };
 
-class SsdFreeRatioFirstAllocationStrategy : public RandomAllocationStrategy {
+class SsdFreeRatioFirstAllocationStrategy final
+    : public RankedAllocationStrategy {
    public:
-    SsdFreeRatioFirstAllocationStrategy() = default;
+    explicit SsdFreeRatioFirstAllocationStrategy(
+        const LocalSsdManager& local_ssd)
+        : local_ssd_(local_ssd) {}
+
+    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
+        const ScopedAllocatorAccess& placement, const size_t slice_length,
+        const size_t replica_num = 1,
+        const std::vector<std::string>& preferred_segments =
+            std::vector<std::string>(),
+        const std::set<std::string>& excluded_segments =
+            std::set<std::string>(),
+        const ReplicaType replica_type = ReplicaType::MEMORY) override;
 
     tl::expected<std::vector<Replica>, ErrorCode> Allocate(
         const AllocatorManager& allocator_manager, const size_t slice_length,
-        const size_t replica_num,
-        const std::vector<std::string>& preferred_segments,
-        const std::set<std::string>& excluded_segments,
-        const ReplicaType replica_type,
-        const SsdMetricsProvider* ssd_provider) override {
-        if (slice_length == 0 || replica_num == 0) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-
-        const auto& names = allocator_manager.getNames();
-        if (names.empty()) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-
-        std::vector<Replica> replicas;
-        replicas.reserve(replica_num);
-        std::set<std::string> used_segments;
-
-        // Handle preferred segments first
-        for (const auto& preferred_segment : preferred_segments) {
-            if (excluded_segments.contains(preferred_segment) ||
-                used_segments.contains(preferred_segment)) {
-                continue;
-            }
-
-            auto buffer = allocateSingle(allocator_manager, preferred_segment,
-                                         slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(preferred_segment);
-                if (replicas.size() == replica_num) {
-                    return replicas;
-                }
-            }
-        }
-
-        const size_t remaining = replica_num - replicas.size();
-
-        // Sample candidates and sort by SSD free ratio
-        size_t sample_count =
-            std::min(kCandidateMultiplier * remaining, names.size());
-
-        size_t start_idx = randomIndex(names.size());
-
-        struct Candidate {
-            size_t name_idx;
-            double ssd_free_ratio;
-        };
-        std::vector<Candidate> candidates;
-        candidates.reserve(sample_count);
-
-        for (size_t i = 0; i < sample_count; ++i) {
-            size_t idx = (start_idx + i) % names.size();
-            const auto& name = names[idx];
-
-            if (excluded_segments.contains(name) ||
-                used_segments.contains(name)) {
-                continue;
-            }
-
-            double ssd_free_ratio = getSegmentSsdFreeRatio(name, ssd_provider);
-            candidates.push_back({idx, ssd_free_ratio});
-        }
-
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) {
-                      return a.ssd_free_ratio > b.ssd_free_ratio;
-                  });
-
-        for (const auto& candidate : candidates) {
-            if (replicas.size() >= replica_num) {
-                break;
-            }
-
-            const auto& name = names[candidate.name_idx];
-            auto buffer = allocateSingle(allocator_manager, name, slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(name);
-            }
-        }
-
-        if (replicas.size() >= replica_num) {
-            return replicas;
-        }
-
-        // Fallback: Random allocation for remaining replicas
-        size_t fallback_idx = randomIndex(names.size());
-        const size_t max_retry = std::min(kMaxRetryLimit, names.size());
-        size_t try_count = 0;
-
-        while (replicas.size() < replica_num && try_count < max_retry) {
-            auto index = fallback_idx % names.size();
-            fallback_idx++;
-            try_count++;
-
-            const auto& name = names[index];
-
-            if (excluded_segments.contains(name) ||
-                used_segments.contains(name)) {
-                continue;
-            }
-
-            auto buffer = allocateSingle(allocator_manager, name, slice_length);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                      ReplicaStatus::PROCESSING, replica_type);
-                used_segments.insert(name);
-            }
-        }
-
-        if (replicas.empty()) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-        return replicas;
-    }
-
-    using AllocationStrategy::Allocate;
+        const size_t replica_num = 1,
+        const std::vector<std::string>& preferred_segments =
+            std::vector<std::string>(),
+        const std::set<std::string>& excluded_segments =
+            std::set<std::string>(),
+        const ReplicaType replica_type = ReplicaType::MEMORY) override;
 
    private:
-    static constexpr size_t kMaxRetryLimit = 100;
-    static constexpr size_t kCandidateMultiplier = 6;
-
-    double getSegmentSsdFreeRatio(
-        const std::string& name, const SsdMetricsProvider* ssd_provider) const {
-        if (!ssd_provider) return 1.0;
-        int64_t total = ssd_provider->getSsdTotalCapacity(name);
-        if (total <= 0) return 1.0;
-        int64_t used = ssd_provider->getSsdUsedBytes(name);
-        used = std::clamp<int64_t>(used, 0, total);
-        int64_t free_bytes = total - used;
-        return static_cast<double>(free_bytes) / static_cast<double>(total);
-    }
+    const LocalSsdManager& local_ssd_;
 };
 
 class CxlAllocationStrategy : public AllocationStrategy {
@@ -745,17 +735,18 @@ class CxlAllocationStrategy : public AllocationStrategy {
         if (cxl_allocators == nullptr || cxl_allocators->size() == 0) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
-        std::shared_ptr<BufferAllocatorBase> cxl_allocator =
-            (*cxl_allocators)[0];
-        if (!cxl_allocator) {
-            LOG(ERROR) << "No CXL allocator in preferred_segment";
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-
         std::vector<Replica> replicas;
         replicas.reserve(replica_num);
 
-        auto buffer = cxl_allocator->allocate(slice_length);
+        std::unique_ptr<AllocatedBuffer> buffer;
+        for (const auto& registration : *cxl_allocators) {
+            if (registration->IsAllocatable()) {
+                buffer = registration->Allocate(slice_length);
+                if (buffer) {
+                    break;
+                }
+            }
+        }
         if (!buffer) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
@@ -780,7 +771,7 @@ class CxlAllocationStrategy : public AllocationStrategy {
  * @brief Factory function to create allocation strategy based on type
  */
 inline std::shared_ptr<AllocationStrategy> CreateAllocationStrategy(
-    AllocationStrategyType type) {
+    AllocationStrategyType type, const LocalSsdManager& local_ssd) {
     switch (type) {
         case AllocationStrategyType::RANDOM:
             return std::make_shared<RandomAllocationStrategy>();
@@ -789,7 +780,8 @@ inline std::shared_ptr<AllocationStrategy> CreateAllocationStrategy(
         case AllocationStrategyType::CXL:
             return std::make_shared<CxlAllocationStrategy>();
         case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
-            return std::make_shared<SsdFreeRatioFirstAllocationStrategy>();
+            return std::make_shared<SsdFreeRatioFirstAllocationStrategy>(
+                local_ssd);
         case AllocationStrategyType::LOCAL_FIRST:
             return std::make_shared<RandomAllocationStrategy>();
         default:

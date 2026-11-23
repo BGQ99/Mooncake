@@ -105,6 +105,11 @@ bool ValidateOpLogBatchEntry(const OpLogEntry& entry, std::string* reason) {
         SetReason(reason, "tenant_id is empty or invalid");
         return false;
     }
+    if (entry.op_type == OpType::OBJECT_STORAGE_MUTATION &&
+        entry.object_key.empty()) {
+        SetReason(reason, "object storage mutation requires a non-empty key");
+        return false;
+    }
     return ValidateOpLogEntrySize(entry, reason);
 }
 
@@ -144,6 +149,17 @@ std::string BuildDurablePrefixKey(const std::string& cluster_id,
         return {};
     }
     return DurablePrefixPath(normalized, source_id);
+}
+
+std::string BuildProducerViewKey(const std::string& cluster_id,
+                                 const std::string& source_id) {
+    std::string normalized = cluster_id;
+    if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
+        return {};
+    }
+    return "/oplog/" + normalized + "/" +
+           (source_id.empty() ? std::string() : source_id + "/") +
+           "producer_view";
 }
 
 BatchRecordRange BuildBatchRecordRange(const std::string& cluster_id,

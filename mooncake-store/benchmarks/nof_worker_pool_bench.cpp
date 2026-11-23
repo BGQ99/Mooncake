@@ -1,5 +1,6 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
+#include <boost/algorithm/string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,20 +22,15 @@
 #include <unordered_set>
 #include <vector>
 
-#include "spdk/spdk_wrapper.h"
-#include "transfer_task.h"
-#include "utils.h"
-// Modified By Yida (v3): GPU Direct 验证（--memory=cuda / --op=verify /
-// --require_dmabuf）
+#include "nof/nof_runtime.h"
 #if defined(USE_NOF_URMA)
-#include "spdk/nof_memory_domain.h"
+#include "nof_gpu_direct_report.h"
 #endif
+#include "transfer_task.h"
 #if defined(USE_NOF_GPU_DIRECT)
 #include <cuda.h>
 #include <cuda_runtime.h>
 #endif
-
-namespace {
 
 constexpr uint64_t KiB = 1024;
 constexpr uint64_t MiB = 1024 * KiB;
@@ -59,18 +55,16 @@ bool WholePoolRegistrationDefault() {
     std::transform(
         value.begin(), value.end(), value.begin(),
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value != "0" && value != "false" && value != "no" &&
-           value != "off";
+    return value != "0" && value != "false" && value != "no" && value != "off";
 #else
     return false;
 #endif
 }
 
-DEFINE_string(
-    endpoints, "",
-    "Comma-separated NoF transport endpoints. To use multiple "
-    "SpdkNofWorkerPool workers with the current implementation, provide "
-    "multiple distinct endpoints/namespaces/targets.");
+DEFINE_string(endpoints, "",
+              "Comma-separated NoF transport endpoints. To use multiple "
+              "NofWorkerPool workers with the current implementation, provide "
+              "multiple distinct endpoints/namespaces/targets.");
 DEFINE_string(op, "read", "Benchmark operation: read, write, or mixed.");
 DEFINE_string(
     rw, "",
@@ -140,6 +134,8 @@ DEFINE_bool(require_dmabuf, false,
             "(meaningful with --memory=cuda).");
 DEFINE_uint64(verify_rounds, 4,
               "Write+read+compare rounds per endpoint in --op=verify mode.");
+
+namespace {
 
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
@@ -325,7 +321,7 @@ struct BenchStats {
 
 struct EndpointContext {
     std::string endpoint;
-    mooncake::nof_seg_handle *seg_handle{nullptr};
+    mooncake::NofSegmentHandle *seg_handle{nullptr};
     uint32_t block_size{0};
     uint64_t range_blocks{0};
     uint64_t io_blocks{0};
@@ -344,11 +340,10 @@ struct EndpointStats {
 struct Slot {
     void *buffer{nullptr};
     size_t buffer_size{0};
-    // Modified By Yida (v3): cuda 模式下 buffer 为 cudaMalloc 设备内存，
-    // cuda_host 为写填充用的 host staging（cudaMallocHost）
+    // CUDA mode uses device memory plus host staging for write patterns.
     bool cuda_buffer{false};
     void *cuda_host{nullptr};
-    std::shared_ptr<mooncake::SpdkNofOperationState> state;
+    std::shared_ptr<mooncake::NofOperationState> state;
     std::unique_ptr<mooncake::TransferFuture> future;
     uint64_t io_bytes{0};
     size_t endpoint_index{0};
@@ -396,16 +391,16 @@ void PublishSubmit(LiveCounters &live);
 void PublishSuccess(LiveCounters &live, uint64_t io_bytes);
 void PublishFailure(LiveCounters &live);
 void SubmitSlot(Slot &slot, EndpointContext &endpoint, size_t endpoint_index,
-                mooncake::SpdkNofWorkerPool &pool, BenchOp op_mode,
+                mooncake::NofWorkerPool &pool, BenchOp op_mode,
                 uint64_t submit_seq, bool measure_now,
                 EndpointStats &endpoint_stats);
 void WorkerLoop(BenchThreadContext *thread_context,
                 std::vector<EndpointContext> *endpoints,
                 std::vector<EndpointStats> *endpoint_stats,
-                mooncake::SpdkNofWorkerPool *pool, BenchOp op_mode,
+                mooncake::NofWorkerPool *pool, BenchOp op_mode,
                 TimePoint warmup_end, TimePoint end,
                 std::atomic<size_t> *active_threads);
-void FreeThreadSlots(mooncake::SpdkWrapper &wrapper,
+void FreeThreadSlots(mooncake::DmaBufferAllocator &allocator,
                      std::vector<BenchThreadContext> &thread_contexts);
 
 void LatencyHistogram::Record(uint64_t latency_ns) {
@@ -566,6 +561,8 @@ int PickTaskOp(BenchOp op_mode, std::mt19937_64 &rng) {
             std::uniform_int_distribution<int> dist(0, 1);
             return dist(rng);
         }
+        case BenchOp::VERIFY:
+            return 0;
     }
     return 0;
 }
@@ -591,7 +588,7 @@ void PublishFailure(LiveCounters &live) {
 }
 
 void SubmitSlot(Slot &slot, EndpointContext &endpoint, size_t endpoint_index,
-                mooncake::SpdkNofWorkerPool &pool, BenchOp op_mode,
+                mooncake::NofWorkerPool &pool, BenchOp op_mode,
                 uint64_t submit_seq, bool measure_now,
                 EndpointStats &endpoint_stats) {
     int op = PickTaskOp(op_mode, endpoint.rng);
@@ -614,14 +611,17 @@ void SubmitSlot(Slot &slot, EndpointContext &endpoint, size_t endpoint_index,
     uint64_t lba = NextLba(endpoint, FLAGS_random_lba);
     slot.io_bytes = slot.buffer_size;
     slot.endpoint_index = endpoint_index;
-    slot.state = std::make_shared<mooncake::SpdkNofOperationState>();
+    slot.state = std::make_shared<mooncake::NofOperationState>();
     slot.future = std::make_unique<mooncake::TransferFuture>(slot.state);
     slot.measure = measure_now;
     slot.submit_time = Clock::now();
 
-    mooncake::SpdkNofTask task(endpoint.seg_handle, slot.buffer, lba,
-                               static_cast<uint32_t>(endpoint.io_blocks), op,
-                               slot.state);
+    const mooncake::NofIOOp nof_op =
+        op == 0 ? mooncake::NofIOOp::kRead : mooncake::NofIOOp::kWrite;
+    const uint64_t byte_offset = lba * endpoint.block_size;
+    const uint64_t byte_length = endpoint.io_blocks * endpoint.block_size;
+    mooncake::NofTask task(endpoint.seg_handle, slot.buffer, byte_offset,
+                           byte_length, nof_op, slot.state);
     pool.submitTask(std::move(task));
     slot.active = true;
 
@@ -634,7 +634,7 @@ void SubmitSlot(Slot &slot, EndpointContext &endpoint, size_t endpoint_index,
 void WorkerLoop(BenchThreadContext *thread_context,
                 std::vector<EndpointContext> *endpoints,
                 std::vector<EndpointStats> *endpoint_stats,
-                mooncake::SpdkNofWorkerPool *pool, BenchOp op_mode,
+                mooncake::NofWorkerPool *pool, BenchOp op_mode,
                 TimePoint warmup_end, TimePoint end,
                 std::atomic<size_t> *active_threads) {
     uint64_t submit_seq = static_cast<uint64_t>(thread_context->thread_index)
@@ -706,7 +706,7 @@ void WorkerLoop(BenchThreadContext *thread_context,
     active_threads->fetch_sub(1, std::memory_order_relaxed);
 }
 
-void FreeThreadSlots(mooncake::SpdkWrapper &wrapper,
+void FreeThreadSlots(mooncake::DmaBufferAllocator &allocator,
                      std::vector<BenchThreadContext> &thread_contexts) {
     for (auto &thread_context : thread_contexts) {
         for (auto &thread_endpoint : thread_context.endpoints) {
@@ -714,24 +714,26 @@ void FreeThreadSlots(mooncake::SpdkWrapper &wrapper,
             // backing allocation is freed.
             thread_endpoint.nof_pool_token.reset();
             for (auto &slot : thread_endpoint.slots) {
-#if defined(USE_NOF_GPU_DIRECT)
-                if (slot.cuda_host) {
-                    cudaFreeHost(slot.cuda_host);
+                if (slot.buffer && !thread_endpoint.buffer_pool) {
+                    allocator.Free(slot.buffer);
                 }
+                if (slot.cuda_host) {
+#if defined(USE_NOF_GPU_DIRECT)
+                    cudaFreeHost(slot.cuda_host);
 #endif
+                    slot.cuda_host = nullptr;
+                }
                 slot.buffer = nullptr;
-                slot.cuda_host = nullptr;
             }
             if (thread_endpoint.buffer_pool) {
 #if defined(USE_NOF_GPU_DIRECT)
                 if (thread_endpoint.cuda_buffer_pool) {
                     cudaFree(thread_endpoint.buffer_pool);
-                } else {
-                    wrapper.Free(thread_endpoint.buffer_pool);
-                }
-#else
-                wrapper.Free(thread_endpoint.buffer_pool);
+                } else
 #endif
+                {
+                    allocator.Free(thread_endpoint.buffer_pool);
+                }
                 thread_endpoint.buffer_pool = nullptr;
                 thread_endpoint.buffer_pool_size = 0;
             }
@@ -739,28 +741,28 @@ void FreeThreadSlots(mooncake::SpdkWrapper &wrapper,
     }
 }
 
-}  // namespace
-
-// ===================== Modified By Yida (v3): verify mode =====================
+// ===================== Modified By Yida (v3): verify mode
+// =====================
 // --op=verify：向每个 endpoint 写入确定性 pattern（cuda 模式先 H2D 拷入用户
 // 显存），NoF 写入后读回，逐字节比对。覆盖 host 与 cuda（GPU Direct）两种
 // buffer。运行在命名空间外，仅使用上面的公开符号。
 
 namespace {
 
-bool VerifyOneOp(mooncake::SpdkNofWorkerPool &pool, EndpointContext &endpoint,
-                 void *buf, uint64_t lba, int op) {
-    auto state = std::make_shared<mooncake::SpdkNofOperationState>();
-    mooncake::SpdkNofTask task(endpoint.seg_handle, buf, lba,
-                               static_cast<uint32_t>(endpoint.io_blocks), op,
-                               state);
+bool VerifyOneOp(mooncake::NofWorkerPool &pool, EndpointContext &endpoint,
+                 void *buf, uint64_t lba, mooncake::NofIOOp op) {
+    auto state = std::make_shared<mooncake::NofOperationState>();
+    mooncake::NofTask task(endpoint.seg_handle, buf, lba * endpoint.block_size,
+                           endpoint.io_blocks * endpoint.block_size, op, state);
     pool.submitTask(std::move(task));
     mooncake::TransferFuture future(state);
     return future.get() == mooncake::ErrorCode::OK;
 }
 
 int RunVerifyMode(std::vector<EndpointContext> &endpoints,
-                  mooncake::SpdkNofWorkerPool &pool, bool use_cuda_memory) {
+                  mooncake::NofWorkerPool &pool,
+                  mooncake::DmaBufferAllocator &allocator,
+                  bool use_cuda_memory) {
     uint64_t total_ops = 0;
     uint64_t failed_ops = 0;
     uint64_t mismatch_ops = 0;
@@ -786,9 +788,8 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
             cudaMemset(read_dst, 0, FLAGS_io_size);
 #endif
         } else {
-            auto &wrapper = mooncake::SpdkWrapper::GetInstance();
-            write_src = wrapper.Alloc(FLAGS_io_size, 0x1000, FLAGS_socket_id);
-            read_dst = wrapper.Alloc(FLAGS_io_size, 0x1000, FLAGS_socket_id);
+            write_src = allocator.Alloc(FLAGS_io_size, 0x1000, FLAGS_socket_id);
+            read_dst = allocator.Alloc(FLAGS_io_size, 0x1000, FLAGS_socket_id);
             host_expected = std::malloc(FLAGS_io_size);
             host_readback = std::malloc(FLAGS_io_size);
         }
@@ -800,9 +801,9 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
         for (uint64_t round = 0; round < FLAGS_verify_rounds; ++round) {
             for (uint64_t slot_idx = 0; slot_idx < FLAGS_iodepth; ++slot_idx) {
                 const uint64_t lba = NextLba(endpoint, FLAGS_random_lba);
-                const uint64_t seq =
-                    (round * 1'000'003ull) ^ (slot_idx * 7919ull) ^
-                    (ep_idx * 104729ull);
+                const uint64_t seq = (round * 1'000'003ull) ^
+                                     (slot_idx * 7919ull) ^
+                                     (ep_idx * 104729ull);
 
                 // 1) 生成 pattern 并放入写入 buffer
                 FillPattern(host_expected, FLAGS_io_size, seq);
@@ -822,7 +823,7 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
                 // 2) NoF 写入（cuda buffer 走 GPU Direct memory domain）
                 ++total_ops;
                 if (!VerifyOneOp(pool, endpoint, write_src, lba,
-                                 /*op=*/1)) {
+                                 mooncake::NofIOOp::kWrite)) {
                     LOG(ERROR) << "verify: WRITE failed ep=" << ep_idx
                                << " round=" << round << " slot=" << slot_idx;
                     ++failed_ops;
@@ -839,7 +840,7 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
                 }
                 ++total_ops;
                 if (!VerifyOneOp(pool, endpoint, read_dst, lba,
-                                 /*op=*/0)) {
+                                 mooncake::NofIOOp::kRead)) {
                     LOG(ERROR) << "verify: READ failed ep=" << ep_idx
                                << " round=" << round << " slot=" << slot_idx;
                     ++failed_ops;
@@ -864,13 +865,14 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
                     size_t diff_off = 0;
                     auto *a = static_cast<const uint8_t *>(host_expected);
                     auto *b = static_cast<const uint8_t *>(host_readback);
-                    while (diff_off < FLAGS_io_size && a[diff_off] == b[diff_off]) {
+                    while (diff_off < FLAGS_io_size &&
+                           a[diff_off] == b[diff_off]) {
                         ++diff_off;
                     }
-                    LOG(ERROR) << "verify: DATA MISMATCH ep=" << ep_idx
-                               << " round=" << round << " slot=" << slot_idx
-                               << " lba=" << lba << " first_diff_off="
-                               << diff_off;
+                    LOG(ERROR)
+                        << "verify: DATA MISMATCH ep=" << ep_idx
+                        << " round=" << round << " slot=" << slot_idx
+                        << " lba=" << lba << " first_diff_off=" << diff_off;
                     ++mismatch_ops;
                 } else {
                     VLOG(1) << "verify: OK ep=" << ep_idx << " round=" << round
@@ -887,9 +889,8 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
             cudaFreeHost(host_readback);
 #endif
         } else {
-            auto &wrapper = mooncake::SpdkWrapper::GetInstance();
-            wrapper.Free(write_src);
-            wrapper.Free(read_dst);
+            allocator.Free(write_src);
+            allocator.Free(read_dst);
             std::free(host_expected);
             std::free(host_readback);
         }
@@ -908,46 +909,8 @@ int RunVerifyMode(std::vector<EndpointContext> &endpoints,
 // --require_dmabuf 时校验确实发生了 DMA-BUF 注册（GPU Direct 生效的证据）
 int ReportUrmaMemoryStats(bool require_dmabuf) {
 #if defined(USE_NOF_URMA)
-    struct spdk_nvme_urma_memory_stats stats{};
-    mooncake::NofMemoryDomainManager::GetUrmaMemoryStats(&stats);
-    auto &manager = mooncake::NofMemoryDomainManager::GetInstance();
-    std::cout << "urma_host_registrations=" << stats.host_registrations << "\n";
-    // accelerator_registrations 是注册尝试数（SPDK 在 provider 检查与
-    // 注册之前即递增，nvme_urma_common.c:368）；成功看 dmabuf +
-    // peer_memory，失败看 urma_registration_failures。
-    std::cout << "urma_accelerator_registrations="
-              << stats.accelerator_registrations << "\n";
-    std::cout << "urma_dmabuf_registrations=" << stats.dmabuf_registrations
-              << "\n";
-    std::cout << "urma_peer_memory_registrations="
-              << stats.peer_memory_registrations << "\n";
-    std::cout << "urma_registration_failures=" << stats.registration_failures
-              << "\n";
-    std::cout << "nof_host_io_total=" << manager.host_io_total() << "\n";
-    // 计数口径（外部审阅 #3 复审）：submitted=提交口径（SubmitRequest
-    // 返回成功），success=完成口径（SPDK completion 无错误）。
-    std::cout << "nof_cuda_io_submitted=" << manager.cuda_io_submitted_total()
-              << "\n";
-    std::cout << "nof_cuda_io_success=" << manager.cuda_io_success_total()
-              << "\n";
-    std::cout << "nof_cuda_io_failed=" << manager.cuda_io_failed_total()
-              << "\n";
-    const auto reads = manager.CudaIoStats(false);
-    const auto writes = manager.CudaIoStats(true);
-    std::cout << "nof_cuda_read_submitted=" << reads.submitted << "\n"
-              << "nof_cuda_read_success=" << reads.success << "\n"
-              << "nof_cuda_read_failed=" << reads.failed << "\n"
-              << "nof_cuda_write_submitted=" << writes.submitted << "\n"
-              << "nof_cuda_write_success=" << writes.success << "\n"
-              << "nof_cuda_write_failed=" << writes.failed << "\n";
-    std::cout << "nof_classify_fail_total=" << manager.classify_fail_total()
-              << "\n";
-    std::cout << "nof_dmabuf_export_total=" << manager.dmabuf_export_total()
-              << "\n";
-    std::cout << "nof_gpu_staging_fallback_total="
-              << manager.gpu_staging_fallback_total() << "\n";
-    std::cout << "nof_payload_staged_bytes=" << manager.payload_staged_bytes()
-              << "\n";
+    const auto stats = mooncake::GetNofGpuDirectStats();
+    std::cout << mooncake::NofGpuDirectAcceptanceReport(stats) << "\n";
     if (require_dmabuf && stats.dmabuf_registrations == 0) {
         LOG(ERROR) << "--require_dmabuf: no URMA DMA-BUF registration observed"
                    << " (GPU Direct did not engage)";
@@ -1007,9 +970,7 @@ int main(int argc, char **argv) {
                 "Invalid --memory. Supported values: host, cuda");
         }
 #if defined(USE_NOF_URMA)
-        if (use_cuda_memory &&
-            !mooncake::NofMemoryDomainManager::GetInstance()
-                 .IsGpuDirectAvailable()) {
+        if (use_cuda_memory && !mooncake::NofGpuDirectAvailable()) {
             LOG(ERROR) << "--memory=cuda requires GPU Direct support (build "
                           "with USE_NOF_GPU_DIRECT and a CUDA device present)";
             return 1;
@@ -1036,6 +997,16 @@ int main(int argc, char **argv) {
             LOG(ERROR) << "--duration_sec must be greater than 0";
             return 1;
         }
+        if (FLAGS_io_size == 0) {
+            LOG(ERROR) << "--io_size must be greater than 0";
+            return 1;
+        }
+        if (use_cuda_memory &&
+            FLAGS_iodepth >
+                std::numeric_limits<size_t>::max() / FLAGS_io_size) {
+            LOG(ERROR) << "CUDA verify buffer size overflow";
+            return 1;
+        }
 
         SetEnvU64IfRequested("MC_NOF_WORKERS", FLAGS_nof_workers);
         SetEnvU64IfRequested("MC_NOF_QPAIRS_PER_SEGMENT",
@@ -1045,31 +1016,37 @@ int main(int argc, char **argv) {
         SetEnvU64IfRequested("MC_NOF_INFLIGHT_BYTES_LIMIT",
                              FLAGS_nof_inflight_bytes_limit);
 
-        auto endpoint_strings = mooncake::splitString(FLAGS_endpoints);
+        std::vector<std::string> endpoint_strings;
+        boost::split(endpoint_strings, FLAGS_endpoints, boost::is_any_of(","),
+                     boost::token_compress_on);
+        for (auto &endpoint : endpoint_strings) {
+            boost::trim(endpoint);
+        }
         if (endpoint_strings.empty()) {
             LOG(ERROR) << "No valid endpoints parsed from --endpoints";
             return 1;
         }
 
-        auto &wrapper = mooncake::SpdkWrapper::GetInstance();
-        if (!wrapper.InitializeEnv()) {
-            LOG(ERROR) << "Failed to initialize SPDK environment";
+        auto runtime = mooncake::CreateNofRuntime();
+        if (!runtime.initiator) {
+            LOG(ERROR) << "NoF is unavailable in this build";
             return 1;
         }
+        auto &initiator = *runtime.initiator;
 
         std::vector<EndpointContext> endpoints;
         endpoints.reserve(endpoint_strings.size());
-        std::unordered_set<mooncake::nof_seg_handle *> unique_handles;
+        std::unordered_set<mooncake::NofSegmentHandle *> unique_handles;
         for (size_t i = 0; i < endpoint_strings.size(); ++i) {
             EndpointContext endpoint(endpoint_strings[i], FLAGS_seed + i);
-            endpoint.seg_handle = wrapper.OpenNofSegment(endpoint.endpoint);
+            endpoint.seg_handle = initiator.OpenSegment(endpoint.endpoint);
             if (!endpoint.seg_handle) {
                 LOG(ERROR) << "Failed to open NoF endpoint: "
                            << endpoint.endpoint;
                 return 1;
             }
-            endpoint.block_size = wrapper.GetBlockSize(endpoint.seg_handle);
-            if (endpoint.block_size == INVALID_BLOCK_SIZE ||
+            endpoint.block_size = initiator.GetBlockSize(endpoint.seg_handle);
+            if (endpoint.block_size == mooncake::kInvalidBlockSize ||
                 endpoint.block_size == 0) {
                 LOG(ERROR) << "Invalid block size for endpoint: "
                            << endpoint.endpoint;
@@ -1105,21 +1082,23 @@ int main(int argc, char **argv) {
         const uint64_t total_iodepth =
             static_cast<uint64_t>(endpoints.size()) * FLAGS_iodepth;
 
+        size_t total_lane_bindings = 0;
+        for (auto *handle : unique_handles) {
+            total_lane_bindings += runtime.initiator->GetLaneCount(handle);
+        }
         LOG(INFO) << "Bench config: endpoints=" << endpoints.size()
                   << ", unique_handles=" << unique_handles.size()
                   << ", configured_nof_workers="
-                  << (FLAGS_nof_workers == 0 ? mooncake::kDefaultSpdkNofWorkers
+                  << (FLAGS_nof_workers == 0 ? mooncake::kDefaultNofWorkers
                                              : FLAGS_nof_workers)
                   << ", io_lanes_per_segment="
-                  << wrapper.GetIoLaneCount(endpoints.front().seg_handle)
+                  << runtime.initiator->GetLaneCount(
+                         endpoints.front().seg_handle)
                   << ", effective_worker_bindings<="
-                  << std::min<uint64_t>(
-                         unique_handles.size() *
-                             wrapper.GetIoLaneCount(
-                                 endpoints.front().seg_handle),
-                         FLAGS_nof_workers == 0
-                             ? mooncake::kDefaultSpdkNofWorkers
-                             : FLAGS_nof_workers)
+                  << std::min<uint64_t>(total_lane_bindings,
+                                        FLAGS_nof_workers == 0
+                                            ? mooncake::kDefaultNofWorkers
+                                            : FLAGS_nof_workers)
                   << ", io_size=" << FLAGS_io_size
                   << ", iodepth_per_endpoint=" << FLAGS_iodepth
                   << ", total_iodepth=" << total_iodepth
@@ -1128,16 +1107,23 @@ int main(int argc, char **argv) {
                   << ", duration_sec=" << FLAGS_duration_sec;
         if (unique_handles.size() < endpoints.size()) {
             LOG(WARNING)
-                << "Some endpoints resolved to the same nof_seg_handle. "
-                   "Duplicate endpoints share that handle's configured I/O "
-                   "lanes and do not create additional qpairs.";
+                << "Some endpoints resolved to the same NofSegmentHandle. "
+                   "Duplicate endpoints share the same configured I/O lanes.";
         }
 
-        // Modified By Yida (v3): verify 模式走独立的同步 写→读→比对 流程，
-        // 不进入吞吐线程池
         if (op_mode == BenchOp::VERIFY) {
-            mooncake::SpdkNofWorkerPool pool;
-            int rc = RunVerifyMode(endpoints, pool, use_cuda_memory);
+#if defined(USE_NOF_URMA)
+            if (FLAGS_nof_whole_pool_register &&
+                !mooncake::NofWholePoolRegistrationAvailable()) {
+                LOG(ERROR) << "--nof_whole_pool_register was requested but "
+                              "whole-pool registration is unavailable";
+                return 1;
+            }
+#endif
+            mooncake::NofWorkerPool verify_pool(runtime.initiator,
+                                                FLAGS_socket_id);
+            int rc = RunVerifyMode(endpoints, verify_pool,
+                                   *runtime.dma_allocator, use_cuda_memory);
             rc |= ReportUrmaMemoryStats(FLAGS_require_dmabuf);
             google::ShutdownGoogleLogging();
             return rc;
@@ -1166,7 +1152,7 @@ int main(int argc, char **argv) {
                 if (FLAGS_iodepth >
                     std::numeric_limits<size_t>::max() / FLAGS_io_size) {
                     LOG(ERROR) << "Benchmark buffer pool size overflow";
-                    FreeThreadSlots(wrapper, thread_contexts);
+                    FreeThreadSlots(*runtime.dma_allocator, thread_contexts);
                     return 1;
                 }
                 thread_endpoint.buffer_pool_size =
@@ -1176,23 +1162,24 @@ int main(int argc, char **argv) {
                     if (cudaMalloc(&thread_endpoint.buffer_pool,
                                    thread_endpoint.buffer_pool_size) !=
                         cudaSuccess) {
-                        LOG(ERROR) << "Failed to allocate CUDA buffer pool of "
-                                   << thread_endpoint.buffer_pool_size
-                                   << " bytes";
-                        FreeThreadSlots(wrapper, thread_contexts);
+                        LOG(ERROR)
+                            << "Failed to allocate CUDA buffer pool of "
+                            << thread_endpoint.buffer_pool_size << " bytes";
+                        FreeThreadSlots(*runtime.dma_allocator,
+                                        thread_contexts);
                         return 1;
                     }
                     thread_endpoint.cuda_buffer_pool = true;
 #endif
                 } else {
-                    thread_endpoint.buffer_pool = wrapper.Alloc(
+                    thread_endpoint.buffer_pool = runtime.dma_allocator->Alloc(
                         thread_endpoint.buffer_pool_size, 0x1000,
                         FLAGS_socket_id);
                 }
                 if (!thread_endpoint.buffer_pool) {
-                    LOG(ERROR) << "Failed to allocate DMA buffer pool of "
+                    LOG(ERROR) << "Failed to allocate buffer pool of "
                                << thread_endpoint.buffer_pool_size << " bytes";
-                    FreeThreadSlots(wrapper, thread_contexts);
+                    FreeThreadSlots(*runtime.dma_allocator, thread_contexts);
                     return 1;
                 }
 
@@ -1200,18 +1187,19 @@ int main(int argc, char **argv) {
                      slot_index < thread_endpoint.slots.size(); ++slot_index) {
                     auto &slot = thread_endpoint.slots[slot_index];
                     slot.buffer_size = FLAGS_io_size;
-                    slot.buffer = static_cast<char *>(
-                                      thread_endpoint.buffer_pool) +
-                                  slot_index * slot.buffer_size;
+                    slot.buffer =
+                        static_cast<char *>(thread_endpoint.buffer_pool) +
+                        slot_index * slot.buffer_size;
                     if (use_cuda_memory) {
 #if defined(USE_NOF_GPU_DIRECT)
                         slot.cuda_buffer = true;
-                        if (cudaMallocHost(&slot.cuda_host,
-                                           slot.buffer_size) != cudaSuccess) {
+                        if (cudaMallocHost(&slot.cuda_host, slot.buffer_size) !=
+                            cudaSuccess) {
                             LOG(ERROR) << "Failed to allocate CUDA host "
                                           "staging of size "
                                        << slot.buffer_size;
-                            FreeThreadSlots(wrapper, thread_contexts);
+                            FreeThreadSlots(*runtime.dma_allocator,
+                                            thread_contexts);
                             return 1;
                         }
 #endif
@@ -1221,24 +1209,27 @@ int main(int argc, char **argv) {
                 if (FLAGS_nof_whole_pool_register) {
 #if defined(USE_NOF_URMA)
                     if (!mooncake::NofWholePoolRegistrationAvailable()) {
-                        LOG(ERROR) << "--nof_whole_pool_register was requested "
-                                      "but this SPDK build does not expose URMA "
-                                      "whole-pool registration";
-                        FreeThreadSlots(wrapper, thread_contexts);
+                        LOG(ERROR)
+                            << "--nof_whole_pool_register was requested "
+                               "but whole-pool registration is unavailable";
+                        FreeThreadSlots(*runtime.dma_allocator,
+                                        thread_contexts);
                         return 1;
                     }
                     const auto &endpoint =
                         endpoints[thread_endpoint.endpoint_index].endpoint;
                     thread_endpoint.nof_pool_token =
-                        mooncake::RegisterNofMemoryPool(
+                        runtime.initiator->RegisterMemoryForEndpoint(
                             endpoint, thread_endpoint.buffer_pool,
                             thread_endpoint.buffer_pool_size);
                     if (!thread_endpoint.nof_pool_token) {
-                        LOG(ERROR) << "Failed to register complete benchmark "
-                                      "buffer pool for endpoint="
-                                   << endpoint << " size="
-                                   << thread_endpoint.buffer_pool_size;
-                        FreeThreadSlots(wrapper, thread_contexts);
+                        LOG(ERROR)
+                            << "Failed to register complete benchmark "
+                               "buffer pool for endpoint="
+                            << endpoint
+                            << " size=" << thread_endpoint.buffer_pool_size;
+                        FreeThreadSlots(*runtime.dma_allocator,
+                                        thread_contexts);
                         return 1;
                     }
                     ++whole_pool_regions;
@@ -1246,7 +1237,7 @@ int main(int argc, char **argv) {
 #else
                     LOG(ERROR) << "--nof_whole_pool_register requires a "
                                   "USE_NOF_URMA build";
-                    FreeThreadSlots(wrapper, thread_contexts);
+                    FreeThreadSlots(*runtime.dma_allocator, thread_contexts);
                     return 1;
 #endif
                 }
@@ -1254,7 +1245,7 @@ int main(int argc, char **argv) {
         }
 
         std::vector<EndpointStats> endpoint_stats(endpoints.size());
-        mooncake::SpdkNofWorkerPool pool;
+        mooncake::NofWorkerPool pool(runtime.initiator, FLAGS_socket_id);
 
         TimePoint start = Clock::now();
         TimePoint warmup_end = start + std::chrono::seconds(FLAGS_warmup_sec);
@@ -1345,7 +1336,7 @@ int main(int argc, char **argv) {
             worker.join();
         }
 
-        FreeThreadSlots(wrapper, thread_contexts);
+        FreeThreadSlots(*runtime.dma_allocator, thread_contexts);
 
         BenchStats total_measured;
         for (const auto &stats : endpoint_stats) {
@@ -1364,13 +1355,13 @@ int main(int argc, char **argv) {
         std::cout << "endpoints=" << endpoints.size() << "\n";
         std::cout << "unique_handles=" << unique_handles.size() << "\n";
         std::cout << "configured_nof_workers="
-                  << (FLAGS_nof_workers == 0 ? mooncake::kDefaultSpdkNofWorkers
+                  << (FLAGS_nof_workers == 0 ? mooncake::kDefaultNofWorkers
                                              : FLAGS_nof_workers)
                   << "\n";
         std::cout << "effective_worker_bindings<="
-                  << std::min<uint64_t>(unique_handles.size(),
+                  << std::min<uint64_t>(total_lane_bindings,
                                         FLAGS_nof_workers == 0
-                                            ? mooncake::kDefaultSpdkNofWorkers
+                                            ? mooncake::kDefaultNofWorkers
                                             : FLAGS_nof_workers)
                   << "\n";
         std::cout << "numjobs=" << effective_submit_threads << "\n";

@@ -336,6 +336,21 @@ ErrorCode ApplyVSegmentStateEntry(
     const OpLogEntry& entry,
     std::unordered_map<std::string, PartitionVSegmentSnapshot>& states,
     std::string* detail) {
+    // Aligned mode (the default) writes one VSEGMENT_RESERVE per put and
+    // VSEGMENT_RELEASE on abort. Their payload is a PartitionOpLogEntry, not a
+    // VSegmentOpLogRecord: parsing it as a state record either failed (replay
+    // stalled) or yielded an empty full_state that wiped the partition. The
+    // replayed pending set is not consumed by ReconcileObjectReferences yet,
+    // and in-flight puts with object metadata are recovered from their
+    // PROCESSING replicas, so reservation records are skipped here.
+    if (entry.op_type == OpType::VSEGMENT_RESERVE ||
+        entry.op_type == OpType::VSEGMENT_RELEASE) {
+        return ErrorCode::OK;
+    }
+    if (entry.op_type != OpType::VSEGMENT_STATE) {
+        if (detail) *detail = "not a vsegment state record";
+        return ErrorCode::INVALID_PARAMS;
+    }
     VSegmentOpLogRecord record;
     try {
         struct_json::from_json(record, entry.payload);

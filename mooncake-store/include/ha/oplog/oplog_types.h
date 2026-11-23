@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "types.h"
+#include "weight_management.h"
 
 namespace mooncake {
 
@@ -17,16 +19,49 @@ enum class OpType : uint8_t {
     SEGMENT_MOUNT = 5,
     SEGMENT_UNMOUNT = 6,
     SEGMENT_UPDATE = 7,
-    VSEGMENT_STATE = 8,
+    WEIGHT_METADATA_UPSERT = 8,
+    WEIGHT_METADATA_DELETE = 9,
+    WEIGHT_LEASE_UPSERT = 10,
+    WEIGHT_LEASE_DELETE = 11,
+    OBJECT_STORAGE_MUTATION = 12,
+    VSEGMENT_STATE = 13,
     // aligned 模式（MC_VSEGMENT_OPLOG_MODE=aligned）下 put 热路径的 reservation
     // 生命周期记录。payload 为序列化的 PartitionOpLogEntry：
     //   VSEGMENT_RESERVE -> event_type = kReserve，payload = {vsegment_id, offset, length}
     //   VSEGMENT_RELEASE -> event_type = kAbort，仅用于 abort / timeout（commit 不写）
     // 未启用 aligned 模式下这两类记录不会被产生。
-    VSEGMENT_RESERVE = 9,
-    VSEGMENT_RELEASE = 10,
+    VSEGMENT_RESERVE = 14,
+    VSEGMENT_RELEASE = 15,
     OP_TYPE_MAX,
 };
+
+struct WeightMetadataUpsertOp {
+    WeightRevisionMetadata metadata;
+    std::optional<WeightResidencyOperation> operation;
+
+    friend bool operator==(const WeightMetadataUpsertOp&,
+                           const WeightMetadataUpsertOp&) = default;
+};
+YLT_REFL(WeightMetadataUpsertOp, metadata, operation);
+
+struct WeightMetadataDeleteOp {
+    WeightRevisionIdentity identity;
+    uint64_t metadata_generation{0};
+
+    friend bool operator==(const WeightMetadataDeleteOp&,
+                           const WeightMetadataDeleteOp&) = default;
+};
+YLT_REFL(WeightMetadataDeleteOp, identity, metadata_generation);
+
+struct WeightLeaseDeleteOp {
+    uint64_t lease_id{0};
+    WeightRevisionIdentity identity;
+    uint64_t fenced_metadata_generation{0};
+
+    friend bool operator==(const WeightLeaseDeleteOp&,
+                           const WeightLeaseDeleteOp&) = default;
+};
+YLT_REFL(WeightLeaseDeleteOp, lease_id, identity, fenced_metadata_generation);
 
 struct SegmentMountOp {
     std::string segment_name;

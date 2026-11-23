@@ -30,6 +30,13 @@ namespace mooncake {
 
 class RdmaTransportTestPeer {
    public:
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+    static void recordCongestionMode(RdmaTransport &transport,
+                                     adaptive_congestion_control::Mode mode) {
+        transport.recordClassicCongestionControlMode(mode);
+    }
+#endif
+
     static void bindMetadata(RdmaTransport &transport,
                              std::shared_ptr<TransferMetadata> metadata,
                              std::string local_server_name) {
@@ -43,16 +50,49 @@ class RdmaTransportTestPeer {
                            std::shared_ptr<RdmaContext> context) {
         transport.context_list_.push_back(std::move(context));
     }
+
+    static void bindTopology(RdmaTransport &transport,
+                             std::shared_ptr<Topology> topology) {
+        transport.local_topology_ = std::move(topology);
+    }
+
+    // Drives the device-initialization loop directly so tests can assert on
+    // the resulting context_list_ layout without a full install().
+    static int initializeResources(RdmaTransport &transport) {
+        return transport.initializeRdmaResources();
+    }
 };
 
 class RdmaContextTestPeer {
    public:
+    static void setTransferWorkerCount(RdmaContext &context, int count) {
+        context.transfer_worker_count_ = count;
+    }
+
+    static void bindWorkerPool(RdmaContext &context,
+                               std::shared_ptr<WorkerPool> pool) {
+        context.worker_pool_ = std::move(pool);
+    }
+
+    static void bindProtectionDomain(RdmaContext &context, ibv_pd *pd) {
+        context.pd_ = pd;
+    }
+
     static bool hasEndpointStore(const RdmaContext &context) {
         return context.endpoint_store_ != nullptr;
     }
 
+    static void bindEndpointStore(RdmaContext &context,
+                                  std::shared_ptr<EndpointStore> store) {
+        context.endpoint_store_ = std::move(store);
+    }
+
+    static void enablePeerGidRecovery(RdmaContext &context) {
+        context.peer_auto_gid_states_.configure(2, true);
+    }
+
     static void seedAutoGidState(RdmaContext &context, ibv_context *verbs_ctx,
-                                 uint8_t port, uint16_t lid, const ibv_gid &gid,
+                                 uint8_t port, uint32_t lid, const ibv_gid &gid,
                                  int gid_index) {
         context.context_ = verbs_ctx;
         context.port_ = port;
@@ -64,6 +104,21 @@ class RdmaContextTestPeer {
 
     static void disableContextForTeardown(RdmaContext &context) {
         context.context_ = nullptr;
+    }
+
+    // Inserts a synthetic memory region (typically backed by a fake ibv_mr)
+    // so deregistration paths can be exercised without RDMA hardware.
+    static void seedMemoryRegion(RdmaContext &context, void *addr,
+                                 size_t length, ibv_mr *mr) {
+        RWSpinlock::WriteGuard guard(context.memory_regions_lock_);
+        context.memory_region_map_[reinterpret_cast<uintptr_t>(addr)] =
+            MemoryRegionMeta{addr, length, mr};
+    }
+
+    static bool hasMemoryRegion(RdmaContext &context, void *addr) {
+        RWSpinlock::ReadGuard guard(context.memory_regions_lock_);
+        return context.findMemoryRegionContaining(reinterpret_cast<uintptr_t>(
+                   addr)) != context.memory_region_map_.end();
     }
 };
 
