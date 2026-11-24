@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iomanip>  // for hex dump debug
 #include <algorithm>
+#include <sstream>
 #include <atomic>
 #include <climits>
 #include <condition_variable>
@@ -133,6 +134,14 @@ void EmitUbSliceBreakdown(const char *op, const std::string &key,
                           const RequestTimingStash &stash,
                           const std::string &local_endpoint);
 
+std::string FormatTransferSegment(const RequestTimingStash &st, bool write_dir,
+                                  int64_t total_us);
+
+void EmitSliceDiagnostics(const char *op, const std::string &key,
+                          const char *status, bool ok, bool sampled,
+                          const RequestTimingStash &stash,
+                          const std::string &local_endpoint);
+
 // Put-family phase timing captured at the real_client layer (prep phases).
 struct PutPhaseTiming {
     int64_t total_us = 0;
@@ -141,6 +150,58 @@ struct PutPhaseTiming {
     int64_t prep_memcpy_us = 0;
     int64_t prep_split_us = 0;
 };
+
+// Format the engine-specific transfer segment of a breakdown[op] line.
+// TENT prints its task-phase decomposition; the classic engine keeps the
+// existing read_*/memwrite_* fields (unchanged names for compatibility).
+std::string FormatTransferSegment(const RequestTimingStash &st, bool write_dir,
+                                  int64_t total_us) {
+    std::ostringstream os;
+    if (st.tent_timing.has_value()) {
+        const auto &tt = st.tent_timing.value();
+        auto delta_us = [](int64_t begin, int64_t end) -> int64_t {
+            return (begin > 0 && end >= begin) ? (end - begin) / 1000 : 0;
+        };
+        os << "engine[tent] admit_us["
+           << delta_us(tt.start_ns, tt.dispatch_ns) << "] queue_prep_us["
+           << delta_us(tt.dispatch_ns, tt.first_post_ns) << "] wire_span_us["
+           << delta_us(tt.first_post_ns, tt.terminal_ns) << "] propagate_us["
+           << delta_us(tt.terminal_ns, tt.ready_ns) << "] slice_count["
+           << tt.slices.size() << "] bytes[" << tt.total_bytes << "]";
+        return os.str();
+    }
+    int64_t submit = 0, queue = 0, urma = 0, teardown = 0, umin = 0, uavg = 0,
+            slice_count = 0;
+    if (st.ub_timing.has_value()) {
+        const auto &ut = st.ub_timing.value();
+        submit = st.read_submit_us;
+        if (ut.submit_ts > 0 && ut.first_post_ts > 0)
+            queue = (ut.first_post_ts - ut.submit_ts) / 1000;
+        urma = ut.wire_max_ns / 1000;
+        umin = ut.wire_min_ns / 1000;
+        uavg = ut.slice_count
+                   ? (ut.wire_sum_ns / (int64_t)ut.slice_count) / 1000
+                   : 0;
+        if (ut.ready_ts > 0 && ut.last_done_ts > 0)
+            teardown = (ut.ready_ts - ut.last_done_ts) / 1000;
+        slice_count = (int64_t)ut.slice_count;
+    }
+    if (write_dir) {
+        os << "engine[classic] memwrite_total_us[" << total_us
+           << "] memwrite_submit_us[" << submit << "] memwrite_queue_us["
+           << queue << "] memwrite_urma_us[" << urma
+           << "] memwrite_teardown_us[" << teardown << "] slice_count["
+           << slice_count << "] memwrite_urma_min_us[" << umin
+           << "] memwrite_urma_avg_us[" << uavg << "]";
+    } else {
+        os << "engine[classic] memread_total_us[" << total_us
+           << "] read_submit_us[" << submit << "] read_queue_us[" << queue
+           << "] read_urma_us[" << urma << "] read_teardown_us[" << teardown
+           << "] slice_count[" << slice_count << "] read_urma_min_us[" << umin
+           << "] read_urma_avg_us[" << uavg << "]";
+    }
+    return os.str();
+}
 
 // Emit the single breakdown[op] line for the put/upsert family.  All ops
 // share one stable field schema so scripts can parse them uniformly; phases
@@ -154,24 +215,9 @@ void EmitPutFamilyBreakdown(const char *op, const std::string &key,
                             const RequestTimingStash &st,
                             const std::string &local_endpoint) {
     if (!sampled && ok) return;
-    int64_t mw_submit = 0, mw_queue = 0, mw_urma = 0, mw_teardown = 0,
-            mw_min = 0, mw_avg = 0, slice_count = 0;
-    if (st.ub_timing.has_value()) {
-        const auto &ut = st.ub_timing.value();
-        mw_submit = st.read_submit_us;
-        if (ut.submit_ts > 0 && ut.first_post_ts > 0)
-            mw_queue = (ut.first_post_ts - ut.submit_ts) / 1000;
-        mw_urma = ut.wire_max_ns / 1000;
-        mw_min = ut.wire_min_ns / 1000;
-        mw_avg = ut.slice_count
-                     ? (ut.wire_sum_ns / (int64_t)ut.slice_count) / 1000
-                     : 0;
-        if (ut.ready_ts > 0 && ut.last_done_ts > 0)
-            mw_teardown = (ut.ready_ts - ut.last_done_ts) / 1000;
-        slice_count = (int64_t)ut.slice_count;
-    }
-    const int64_t memwrite_total_us =
-        st.ub_timing.has_value() ? st.transfer_us : 0;
+    const bool have_transfer =
+        st.ub_timing.has_value() || st.tent_timing.has_value();
+    const int64_t transfer_total_us = have_transfer ? st.transfer_us : 0;
     MC_LOG(INFO) << "breakdown[" << op << "] key[" << key << "] status["
                  << status << "] size[" << payload_bytes << "] replicas["
                  << st.replicas << "] start_time[" << FormatWallClock(t0_wall)
@@ -183,21 +229,14 @@ void EmitPutFamilyBreakdown(const char *op, const std::string &key,
                  << "] checksum_us[" << st.checksum_us
                  << "] prepare_us[" << st.prepare_us
                  << "] query_us[" << st.query_us
-                 << "] put_start_us[" << st.put_start_us
-                 << "] memwrite_total_us[" << memwrite_total_us
-                 << "] memwrite_submit_us[" << mw_submit
-                 << "] memwrite_queue_us[" << mw_queue
-                 << "] memwrite_urma_us[" << mw_urma
-                 << "] memwrite_teardown_us[" << mw_teardown
-                 << "] slice_count[" << slice_count
-                 << "] memwrite_urma_min_us[" << mw_min
-                 << "] memwrite_urma_avg_us[" << mw_avg
-                 << "] put_end_us[" << st.put_end_us
+                 << "] put_start_us[" << st.put_start_us << "] "
+                 << FormatTransferSegment(st, true, transfer_total_us)
+                 << " put_end_us[" << st.put_end_us
                  << "] finalize_us[" << st.finalize_us
                  << "] cache_invalidate_us[" << st.cache_invalidate_us
                  << "] revoke_us[" << st.revoke_us
                  << "] total_us[" << pt.total_us << "]";
-    EmitUbSliceBreakdown(op, key, status, ok, sampled, st, local_endpoint);
+    EmitSliceDiagnostics(op, key, status, ok, sampled, st, local_endpoint);
 }
 
 // Emit per-slice detail lines for the UB path.  Lines are emitted when the
@@ -231,7 +270,8 @@ void EmitUbSliceBreakdown(const char *op, const std::string &key,
                     ? (s.post_ts - ut.submit_ts) / 1000
                     : -1;
             MC_LOG(INFO) << "breakdown[" << op << ".slice] key[" << key
-                         << "] slice_idx[" << i << "/" << n << "] offset["
+                         << "] engine[classic] slice_idx[" << i << "/" << n
+                         << "] offset["
                          << s.offset << "] bytes[" << s.bytes << "] src["
                          << local_endpoint << "] dst[" << s.peer_nic_path
                          << "] slice_queue_us[" << slice_queue_us
@@ -239,6 +279,152 @@ void EmitUbSliceBreakdown(const char *op, const std::string &key,
                          << "] status[" << status << "]";
         }
     }
+}
+
+namespace {
+
+struct TentSliceDerived {
+    int64_t queue_us = -1;
+    int64_t route_us = -1;
+    int64_t path_us = -1;
+    int64_t seg_us = -1;
+    int64_t post_call_us = -1;
+    int64_t wire_us = -1;
+};
+
+TentSliceDerived DeriveTentSlice(const UbSliceTiming &s) {
+    TentSliceDerived d;
+    const int64_t post = s.post_ts;
+    const int64_t done = s.done_ts;
+    if (s.queued_ns > 0 && s.dequeued_ns >= s.queued_ns)
+        d.queue_us = (int64_t)(s.dequeued_ns - s.queued_ns) / 1000;
+    if (s.dequeued_ns > 0 && s.route_ready_ns >= s.dequeued_ns)
+        d.route_us = (int64_t)(s.route_ready_ns - s.dequeued_ns) / 1000;
+    if (s.route_ready_ns > 0 && s.path_selected_ns >= s.route_ready_ns)
+        d.path_us = (int64_t)(s.path_selected_ns - s.route_ready_ns) / 1000;
+    if (s.path_selected_ns > 0 && s.segments_ready_ns >= s.path_selected_ns)
+        d.seg_us =
+            (int64_t)(s.segments_ready_ns - s.path_selected_ns) / 1000;
+    if (post > 0 && s.post_returned_ns >= (uint64_t)post)
+        d.post_call_us = (int64_t)(s.post_returned_ns - (uint64_t)post) / 1000;
+    if (post > 0 && done > 0) d.wire_us = (done - post) / 1000;
+    return d;
+}
+
+}  // namespace
+
+// TENT slice diagnostics: exactly one aggregate stats line plus detail lines
+// only for slices exceeding MC_UB_SLOW_SLICE_US (capped), so the healthy path
+// costs one line regardless of slice count (an 8MB request is ~128 slices).
+void EmitTentSliceDiagnostics(const char *op, const std::string &key,
+                              const char *status, bool ok, bool sampled,
+                              const TentTransferTiming &tt,
+                              const std::string &local_endpoint) {
+    if (tt.slices.empty()) return;
+    const int64_t slow_us = UbSlowSliceUs();
+    const size_t n = tt.slices.size();
+    std::vector<TentSliceDerived> derived(n);
+    std::vector<size_t> slow_idx;
+    std::vector<int64_t> wire_pos;
+    wire_pos.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        derived[i] = DeriveTentSlice(tt.slices[i]);
+        if (derived[i].wire_us >= 0) wire_pos.push_back(derived[i].wire_us);
+        if (derived[i].wire_us > slow_us) slow_idx.push_back(i);
+    }
+    if (!sampled && ok && slow_idx.empty()) return;
+
+    int64_t route_sum = 0, route_max = -1, path_sum = 0, path_max = -1;
+    int64_t seg_sum = 0, seg_max = -1, post_sum = 0, post_max = -1;
+    int64_t queue_max = -1, wire_sum = 0, wire_max = -1;
+    uint64_t defer_total = 0, attempt_total = 0;
+    size_t slowest = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto &d = derived[i];
+        defer_total += tt.slices[i].defer_count;
+        attempt_total += tt.slices[i].attempt;
+        if (d.queue_us > queue_max) queue_max = d.queue_us;
+        if (d.route_us >= 0) {
+            route_sum += d.route_us;
+            if (d.route_us > route_max) route_max = d.route_us;
+        }
+        if (d.path_us >= 0) {
+            path_sum += d.path_us;
+            if (d.path_us > path_max) path_max = d.path_us;
+        }
+        if (d.seg_us >= 0) {
+            seg_sum += d.seg_us;
+            if (d.seg_us > seg_max) seg_max = d.seg_us;
+        }
+        if (d.post_call_us >= 0) {
+            post_sum += d.post_call_us;
+            if (d.post_call_us > post_max) post_max = d.post_call_us;
+        }
+        if (d.wire_us >= 0) {
+            wire_sum += d.wire_us;
+            if (d.wire_us > wire_max) {
+                wire_max = d.wire_us;
+                slowest = i;
+            }
+        }
+    }
+    int64_t wire_p50 = -1, wire_p95 = -1;
+    if (!wire_pos.empty()) {
+        std::sort(wire_pos.begin(), wire_pos.end());
+        wire_p50 = wire_pos[(wire_pos.size() - 1) * 50 / 100];
+        wire_p95 = wire_pos[(wire_pos.size() - 1) * 95 / 100];
+    }
+    const auto &slowest_slice = tt.slices[slowest];
+    MC_LOG(INFO) << "breakdown[" << op << ".slice_stats] key[" << key
+                 << "] engine[tent] status[" << status << "] slices[" << n
+                 << "] bytes[" << tt.total_bytes << "] slice_queue_us_max["
+                 << queue_max << "] prep_route_us_sum[" << route_sum
+                 << "] prep_route_us_max[" << route_max << "] prep_path_us_sum["
+                 << path_sum << "] prep_path_us_max[" << path_max
+                 << "] prep_seg_us_sum[" << seg_sum << "] prep_seg_us_max["
+                 << seg_max << "] post_call_us_sum[" << post_sum
+                 << "] post_call_us_max[" << post_max << "] wire_us_p50["
+                 << wire_p50 << "] wire_us_p95[" << wire_p95
+                 << "] wire_us_max[" << wire_max << "] wire_us_sum[" << wire_sum
+                 << "] defer_total[" << defer_total << "] attempt_total["
+                 << attempt_total << "] slow_count[" << slow_idx.size()
+                 << "] slowest_idx[" << slowest << "] slowest_offset["
+                 << slowest_slice.offset << "] slowest_wire_us[" << wire_max
+                 << "]";
+
+    constexpr size_t kMaxDetailLines = 8;
+    std::sort(slow_idx.begin(), slow_idx.end(), [&derived](size_t a, size_t b) {
+        return derived[a].wire_us > derived[b].wire_us;
+    });
+    const size_t emit_n = std::min(slow_idx.size(), kMaxDetailLines);
+    for (size_t k = 0; k < emit_n; ++k) {
+        const size_t i = slow_idx[k];
+        const auto &s = tt.slices[i];
+        const auto &d = derived[i];
+        MC_LOG(INFO) << "breakdown[" << op << ".slice] key[" << key
+                     << "] engine[tent] slice_idx[" << i << "/" << n
+                     << "] offset[" << s.offset << "] bytes[" << s.bytes
+                     << "] src[" << local_endpoint << "] dst["
+                     << s.peer_nic_path << "] slice_queue_us[" << d.queue_us
+                     << "] prep_route_us[" << d.route_us << "] prep_path_us["
+                     << d.path_us << "] prep_seg_us[" << d.seg_us
+                     << "] post_call_us[" << d.post_call_us << "] wire_us["
+                     << d.wire_us << "] attempt[" << s.attempt << "] defer["
+                     << s.defer_count << "] status[" << status << "]";
+    }
+}
+
+// Dispatch slice diagnostics to the engine-specific implementation.
+void EmitSliceDiagnostics(const char *op, const std::string &key,
+                          const char *status, bool ok, bool sampled,
+                          const RequestTimingStash &stash,
+                          const std::string &local_endpoint) {
+    if (stash.tent_timing.has_value()) {
+        EmitTentSliceDiagnostics(op, key, status, ok, sampled,
+                                 stash.tent_timing.value(), local_endpoint);
+        return;
+    }
+    EmitUbSliceBreakdown(op, key, status, ok, sampled, stash, local_endpoint);
 }
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
@@ -4671,51 +4857,33 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         const int64_t buf_alloc_us = us(t_alloc - t_select);
         const int64_t total_us = us(now - t0);
 
-        int64_t read_submit_us = 0, read_queue_us = 0, read_urma_us = 0;
-        int64_t read_teardown_us = 0, read_urma_min_us = 0,
-                read_urma_avg_us = 0, read_bytes = 0, slice_count = 0;
-        if (g_request_timing.ub_timing.has_value()) {
-            const auto &ut = g_request_timing.ub_timing.value();
-            read_submit_us = g_request_timing.read_submit_us;
-            if (ut.submit_ts > 0 && ut.first_post_ts > 0)
-                read_queue_us = (ut.first_post_ts - ut.submit_ts) / 1000;
-            read_urma_us = ut.wire_max_ns / 1000;
-            read_urma_min_us = ut.wire_min_ns / 1000;
-            read_urma_avg_us =
-                ut.slice_count
-                    ? (ut.wire_sum_ns / (int64_t)ut.slice_count) / 1000
-                    : 0;
-            if (ut.ready_ts > 0 && ut.last_done_ts > 0)
-                read_teardown_us = (ut.ready_ts - ut.last_done_ts) / 1000;
-            read_bytes = (int64_t)ut.total_bytes;
-            slice_count = (int64_t)ut.slice_count;
+        const auto &st = g_request_timing;
+        int64_t read_bytes = 0;
+        if (st.tent_timing.has_value()) {
+            read_bytes = (int64_t)st.tent_timing.value().total_bytes;
+        } else if (st.ub_timing.has_value()) {
+            read_bytes = (int64_t)st.ub_timing.value().total_bytes;
         }
-
+        const int64_t transfer_total_us =
+            (st.ub_timing.has_value() || st.tent_timing.has_value()) ? read_us
+                                                                     : 0;
         MC_LOG(INFO) << "breakdown[get_buffer] key[" << key << "] status["
                      << status << "] size[" << read_bytes << "] type["
                      << replica_type << "] replica_count[" << replica_count
-                     << "] remote_endpoint["
-                     << remote_endpoint << "] local_endpoint["
-                     << client_->GetSegmentEndpoint() << "] start_time["
-                     << FormatWallClock(t0_wall) << "]"
+                     << "] remote_endpoint[" << remote_endpoint
+                     << "] local_endpoint[" << client_->GetSegmentEndpoint()
+                     << "] start_time[" << FormatWallClock(t0_wall) << "]"
                      << " query_total_us[" << query_total_us
-                     << "] query_route_us[" << g_request_timing.query_route_us
-                     << "] query_rpc_us[" << g_request_timing.query_rpc_us
+                     << "] query_route_us[" << st.query_route_us
+                     << "] query_rpc_us[" << st.query_rpc_us
                      << "] select_us[" << select_us << "] buf_alloc_us["
-                     << buf_alloc_us << "] memread_total_us[" << read_us
-                     << "] read_submit_us[" << read_submit_us
-                     << "] read_queue_us[" << read_queue_us
-                     << "] read_urma_us[" << read_urma_us
-                     << "] read_teardown_us[" << read_teardown_us
-                     << "] slice_count[" << slice_count
-                     << "] read_urma_min_us[" << read_urma_min_us
-                     << "] read_urma_avg_us[" << read_urma_avg_us
-                     << "] memcpy_us[0] total_us[" << total_us << "]";
+                     << buf_alloc_us << "] "
+                     << FormatTransferSegment(st, false, transfer_total_us)
+                     << " memcpy_us[0] total_us[" << total_us << "]";
 
-        // Per-slice detail lines: emitted when sampled, when the request
-        // failed, or when any slice exceeds the slow-slice threshold.
-        EmitUbSliceBreakdown("get_buffer", key, status, ok, breakdown_log,
-                             g_request_timing,
+        // Slice diagnostics: aggregate stats line by default; detail lines
+        // only for slow slices (engine-specific shape).
+        EmitSliceDiagnostics("get_buffer", key, status, ok, breakdown_log, st,
                              client_->GetSegmentEndpoint());
     };
 

@@ -943,7 +943,8 @@ void UbWorkers::processPending(const PendingSlice& pending,
         return;
     }
     const bool traced = pending.task && pending.task->traceEnabled();
-    if (traced) pending.slice->noteDequeued(steadyNowNs());
+    // Timing checkpoints are always recorded (observability-only, cheap).
+    pending.slice->noteDequeued(steadyNowNs());
     Route route;
     auto status = buildRoute(pending, route);
     if (!status.ok()) {
@@ -961,7 +962,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
                                                       : route.local_location,
             route.remote_buffer->location);
     }
-    const uint64_t route_ready_ns = traced ? steadyNowNs() : 0;
+    const uint64_t route_ready_ns = steadyNowNs();
 
     std::shared_ptr<UbEndpoint> endpoint;
     UbPostPath path;
@@ -980,7 +981,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
         }
         return;
     }
-    const uint64_t path_selected_ns = traced ? steadyNowNs() : 0;
+    const uint64_t path_selected_ns = steadyNowNs();
 
     LocalSegmentRef local;
     status = buffers_->findLocal(
@@ -1010,7 +1011,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
         }
         return;
     }
-    const uint64_t segments_ready_ns = traced ? steadyNowNs() : 0;
+    const uint64_t segments_ready_ns = steadyNowNs();
 
     if (!endpoint->tryAcquireOutstanding(pending.slice->spec().length)) {
         (void)quota_->release(reservation);
@@ -1040,10 +1041,8 @@ void UbWorkers::processPending(const PendingSlice& pending,
         inflight->posted_ns,
         static_cast<uint64_t>(params_.slice_timeout_ms) * 1'000'000ULL);
 
-    if (traced) {
-        pending.slice->notePrepareCheckpoints(route_ready_ns, path_selected_ns,
-                                              segments_ready_ns);
-    }
+    pending.slice->notePrepareCheckpoints(route_ready_ns, path_selected_ns,
+                                          segments_ready_ns);
     if (!pending.slice->tryCommitPost(*attempt, inflight->posted_ns)) {
         endpoint->releaseOutstanding(pending.slice->spec().length);
         (void)quota_->release(reservation);
@@ -1069,7 +1068,7 @@ void UbWorkers::processPending(const PendingSlice& pending,
     size_t posted_count = 0;
     status = jetty ? adapter_->post(jetty, {work}, posted_count)
                    : Status::InternalError("UB endpoint has no Jetty" LOC_MARK);
-    if (traced) pending.slice->notePostReturned(steadyNowNs());
+    pending.slice->notePostReturned(steadyNowNs());
     if (posted_count == 1) {
         rail_monitor_->registerPath(path);
         if (!status.ok()) {

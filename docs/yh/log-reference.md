@@ -1389,3 +1389,50 @@ remove 族为薄行：`breakdown[remove]`、`breakdown[batchRemove]`，仅含
   `last_done_ts → ready_ts`。
 - 旧的 `transfer_member_latency` 已删除，逐 slice 信息由
   `breakdown[<op>.slice]` 提供。
+
+### 14.7 TENT 引擎（UB rail）打点差异
+
+`MC_USE_TENT=1`（或 `MC_USE_TEV1=1`）时进程改用 TENT 运行时；同一进程内
+只存在一种引擎，breakdown 行因此总是由单一引擎产出。每行带
+`engine[tent]` / `engine[classic]` 标记，便于迁移前后日志同管线对比。
+
+**主行 `breakdown[op]` 的传输段（TENT）**——任务级四相位，可加和：
+
+| 字段 | 计算 | 含义 |
+|------|------|------|
+| `admit_us` | dispatch − start | runtime admission 队列 + dispatch window |
+| `queue_prep_us` | first_post − dispatch | transport 选择 + 任务/slice 创建 + worker 排队 + 全部 prepare |
+| `wire_span_us` | terminal − first_post | 首 post → 末 slice 终态 |
+| `propagate_us` | ready − terminal | 状态传播 + store 轮询感知 |
+
+`admit + queue_prep + wire_span + propagate ≈ transfer 总跨度`。classic 引擎
+的传输段字段（`memread_total_us`/`read_*`/`memwrite_*`）保持不变。
+
+**`breakdown[<op>.slice_stats]`（TENT，每请求一条）**：`slices/bytes/
+slice_queue_us_max / prep_route_us_sum|max / prep_path_us_sum|max /
+prep_seg_us_sum|max / post_call_us_sum|max / wire_us_p50|p95|max|sum /
+defer_total / attempt_total / slow_count / slowest_idx|offset|wire_us`。
+
+- `slice_queue_us` = dequeued − queued（worker 队列等待）
+- `prep_route_us` / `prep_path_us` / `prep_seg_us` = 路由解析 / 端点+配额 /
+  本地+远端段就绪 三个 prepare 子阶段
+- `post_call_us` = post_returned − posted（URMA post 调用本体）
+- `wire_us` = done − posted（纯传输，含 CQE 取件）
+
+**`breakdown[<op>.slice]`（TENT，仅慢块）**：只有 `wire_us >
+MC_UB_SLOW_SLICE_US` 的 slice 才发，**上限 8 行**（按 wire 降序），字段为
+单 slice 完整时间线 + `attempt/defer`。健康路径零明细行（8MB 请求默认约
+128 个 64KB slice，逐行输出会成为日志风暴）。
+
+**粒度与时钟注意**：
+
+- TENT slice 粒度 = `transports/ub/slice_size`（默认 64KB；8MB → 128 slice），
+  与 classic 的 store 切分粒度不同，`slice_count`/分位数不可跨引擎比较
+- TENT 内部时间戳为 steady_clock 纳秒；breakdown 只消费差值（µs），
+  绝对值不参与输出。`start_time[]` 仍是 store 层墙钟
+- TENT `queue_us` 扩展语义（含 admission/dispatch/prepare）已由
+  `admit_us`/`queue_prep_us` 拆分，不再单列
+
+**开销**：为让 prepare 子阶段常开，worker 对每个 slice 无条件记录 3 个
+时间戳（3 次 clock 读 + 原子写，约 ~100ns/slice；128 slice ≈ ~13µs/请求）。
+统计行为单行输出，明细行按阈值触发。

@@ -42,6 +42,9 @@ struct RequestTimingStash {
     // Transfer sub-segments (written by TransferData after future->get()).
     // Contains per-slice wire times, submit/post/done timestamps.
     std::optional<UbTransferTiming> ub_timing;
+    // TENT-native task timing (mutually exclusive with ub_timing: a request is
+    // served by exactly one engine).
+    std::optional<TentTransferTiming> tent_timing;
     // Client-side submit time (slices + TE submit call), from TransferData.
     int64_t read_submit_us = 0;
 

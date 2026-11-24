@@ -1644,8 +1644,66 @@ void TransferEngineOperationState::check_task_status() {
         ec = ErrorCode::TRANSFER_FAIL;
     }
 
-    collect_ub_timing();
+    if (engine_.isUsingTent()) {
+        collect_tent_timing();
+    } else {
+        collect_ub_timing();
+    }
     set_result_internal(ec);
+}
+
+void TransferEngineOperationState::collect_tent_timing() {
+    if (tent_engine_ == nullptr) return;
+    TentTransferTiming timing;
+    bool has_any = false;
+    for (size_t i = 0; i < batch_size_; ++i) {
+        Transport::TaskPhaseTiming phase;
+        auto phase_status = engine_.getTaskPhaseTiming(batch_id_, i, phase);
+        std::vector<Transport::SliceTiming> slices;
+        auto slice_status = engine_.getSliceTimings(batch_id_, i, slices);
+        if (!phase_status.ok() || !slice_status.ok()) continue;
+        // Task-level stamps share one clock domain across tasks (steady ns),
+        // so earliest-first / latest-last aggregation is valid.
+        if (phase.start_ts > 0 &&
+            (timing.start_ns == 0 || phase.start_ts < timing.start_ns))
+            timing.start_ns = phase.start_ts;
+        if (phase.dispatch_ts > 0 &&
+            (timing.dispatch_ns == 0 || phase.dispatch_ts < timing.dispatch_ns))
+            timing.dispatch_ns = phase.dispatch_ts;
+        if (phase.first_post_ts > 0 &&
+            (timing.first_post_ns == 0 ||
+             phase.first_post_ts < timing.first_post_ns))
+            timing.first_post_ns = phase.first_post_ts;
+        if (phase.terminal_ts > timing.terminal_ns)
+            timing.terminal_ns = phase.terminal_ts;
+        for (const auto& t : slices) {
+            if (t.post_ts <= 0) continue;
+            has_any = true;
+            timing.total_bytes += t.length;
+            UbSliceTiming rec;
+            rec.offset = t.offset;
+            rec.bytes = t.length;
+            rec.peer_nic_path = t.peer_nic_path;
+            rec.post_ts = t.post_ts;
+            rec.done_ts = t.done_ts;
+            rec.dequeued_ns = t.dequeued_ns;
+            rec.route_ready_ns = t.route_ready_ns;
+            rec.path_selected_ns = t.path_selected_ns;
+            rec.segments_ready_ns = t.segments_ready_ns;
+            rec.post_returned_ns = t.post_returned_ns;
+            rec.attempt = t.attempt;
+            rec.defer_count = t.defer_count;
+            timing.slices.push_back(std::move(rec));
+        }
+    }
+    if (!has_any) return;
+    // ready_ts is taken in the TENT (steady) clock domain so propagate_us is
+    // a valid difference against terminal_ns.
+    timing.ready_ns = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    tent_timing_ = std::move(timing);
 }
 
 void TransferEngineOperationState::collect_ub_timing() {
@@ -1892,6 +1950,10 @@ std::optional<NofTransferTiming> TransferFuture::nofTiming() const {
 
 std::optional<UbTransferTiming> TransferFuture::ubTiming() const {
     return state_->ub_timing();
+}
+
+std::optional<TentTransferTiming> TransferFuture::tentTiming() const {
+    return state_->tent_timing();
 }
 
 TransferStrategy TransferFuture::strategy() const {

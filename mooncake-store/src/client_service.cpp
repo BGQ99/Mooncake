@@ -7597,7 +7597,11 @@ ErrorCode Client::TransferData(
                       : std::chrono::steady_clock::time_point{};
     // Feed the per-request timing stash for the breakdown[op] line.
     if (strategy == TransferStrategy::TRANSFER_ENGINE) {
-        g_request_timing.ub_timing = future->ubTiming();
+        if (auto tent = future->tentTiming(); tent.has_value()) {
+            g_request_timing.tent_timing = std::move(tent);
+        } else {
+            g_request_timing.ub_timing = future->ubTiming();
+        }
     }
     if (result != ErrorCode::OK && failed_endpoints)
         failed_endpoints->insert(endpoints.begin(), endpoints.end());
