@@ -1686,6 +1686,7 @@ void TransferEngineOperationState::collect_tent_timing() {
             rec.peer_nic_path = t.peer_nic_path;
             rec.post_ts = t.post_ts;
             rec.done_ts = t.done_ts;
+            rec.queued_ns = t.queued_ns;
             rec.dequeued_ns = t.dequeued_ns;
             rec.route_ready_ns = t.route_ready_ns;
             rec.path_selected_ns = t.path_selected_ns;

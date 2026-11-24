@@ -101,6 +101,7 @@ struct UbSliceTiming {
     int64_t done_ts = 0;
     // TENT prepare sub-phase timestamps (steady-clock ns, same domain as the
     // TENT transfer stamps). All zero on the classic path.
+    uint64_t queued_ns = 0;
     uint64_t dequeued_ns = 0;
     uint64_t route_ready_ns = 0;
     uint64_t path_selected_ns = 0;

@@ -1128,6 +1128,7 @@ Status TransferEngine::getSliceTimings(
             timing.offset = s.offset;
             timing.post_ts = static_cast<int64_t>(s.posted_ns);
             timing.done_ts = static_cast<int64_t>(s.done_ns);
+            timing.queued_ns = s.queued_ns;
             timing.dequeued_ns = s.dequeued_ns;
             timing.route_ready_ns = s.route_ready_ns;
             timing.path_selected_ns = s.path_selected_ns;

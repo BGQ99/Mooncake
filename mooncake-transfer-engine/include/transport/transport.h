@@ -639,6 +639,7 @@ class Transport {
         uint64_t offset = 0;
         // Optional prepare sub-phase timestamps (steady-clock ns). Only the
         // TENT UB rail fills these today; the classic path leaves them zero.
+        uint64_t queued_ns = 0;
         uint64_t dequeued_ns = 0;
         uint64_t route_ready_ns = 0;
         uint64_t path_selected_ns = 0;
