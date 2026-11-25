@@ -1450,3 +1450,114 @@ MC_UB_SLOW_SLICE_US` 的 slice 才发，**上限 8 行**（按 wire 降序），
 （wire 用 posted/terminal，为基础字段，恒有效）；主行四相位
 （admit/queue_prep/wire_span/propagate）不受门控影响。统计行为单行输出，
 明细行按 `MC_UB_SLOW_SLICE_US` 阈值触发。
+
+### 14.8 示例输出（合并后当前状态，供解析器构建树结构）
+
+所有行为 MC_LOG，行首为 glog 前缀 + `trace_id[<id>]`（无 trace 时为
+`trace_id[none]`）。字段一律 `key[value]`，`value` 不含 `]`；`start_time`
+值含空格（`YYYY-mm-dd HH:MM:SS.uuuuuu`），按括号感知解析。
+
+#### A. 写侧每请求两行（put/put_from/upsert/upsert_from，我方 breakdown[op] 体系）
+
+**主行 `breakdown[op]`** —— TENT 引擎：
+
+```
+trace_id[18446744073] breakdown[upsert] key[mooncake_kvtest_0_0] status[ok] size[131072] replicas[2] start_time[2026-11-25 10:23:41.882310] prep_total_us[52] prep_buf_alloc_us[8] prep_memcpy_us[41] prep_split_us[3] checksum_us[29] prepare_us[4] query_us[57] put_start_us[0] engine[tent] admit_us[10] queue_prep_us[90] wire_span_us[150] propagate_us[4] slice_count[2] bytes[131072] put_end_us[0] finalize_us[60] cache_invalidate_us[2] revoke_us[0] total_us[458]
+```
+
+**聚合行 `breakdown[op.slice_stats]`** —— 同一请求（门控开，
+`MC_TRANSFER_TRACE_MIN_BYTES=1`）：
+
+```
+trace_id[18446744073] breakdown[upsert.slice_stats] key[mooncake_kvtest_0_0] engine[tent] status[ok] slices[2] bytes[131072] slice_queue_us_max[14] prep_route_us_sum[21] prep_route_us_max[12] prep_path_us_sum[9] prep_path_us_max[5] prep_seg_us_sum[16] prep_seg_us_max[9] post_call_us_sum[7] post_call_us_max[4] wire_us_p50[148] wire_us_p95[158] wire_us_max[160] wire_us_sum[308] defer_total[0] attempt_total[2] slow_count[0] slowest_idx[1] slowest_offset[65536] slowest_wire_us[160]
+```
+
+门控关闭（默认 `MC_TRANSFER_TRACE_MIN_BYTES=0`）时，同一请求的
+`slice_queue_us_max` 为 `-1`、`prep_*_sum` 为 `0`、`prep_*_max` 为 `-1`、
+`post_call_us_*` 为 `0/-1`，wire 统计不受影响：
+
+```
+trace_id[18446744073] breakdown[upsert.slice_stats] key[mooncake_kvtest_0_0] engine[tent] status[ok] slices[2] bytes[131072] slice_queue_us_max[-1] prep_route_us_sum[0] prep_route_us_max[-1] prep_path_us_sum[0] prep_path_us_max[-1] prep_seg_us_sum[0] prep_seg_us_max[-1] post_call_us_sum[0] post_call_us_max[-1] wire_us_p50[148] wire_us_p95[158] wire_us_max[160] wire_us_sum[308] defer_total[0] attempt_total[2] slow_count[0] slowest_idx[1] slowest_offset[65536] slowest_wire_us[160]
+```
+
+**慢块明细行 `breakdown[op.slice]`** —— 仅当某 slice 的
+`wire_us > MC_UB_SLOW_SLICE_US`（默认 1000）时按 wire 降序发，≤8 行：
+
+```
+trace_id[18446744073] breakdown[upsert.slice] key[mooncake_kvtest_0_0] engine[tent] slice_idx[1/2] offset[65536] bytes[65536] src[10.20.1.7:50051] dst[seg2/dev0] slice_queue_us[14] prep_route_us[12] prep_path_us[5] prep_seg_us[9] post_call_us[4] wire_us[160] attempt[1] defer[0] status[ok]
+```
+
+**经典引擎**（非 TENT，`MC_USE_TENT` 未开）时主行传输段为
+`engine[classic]` + `memwrite_*` 字段（get 侧对应 `memread_*` + `read_*`），
+无四相位：
+
+```
+trace_id[18446744073] breakdown[put] key[bench/obj_000123] status[ok] size[1048576] replicas[2] start_time[2026-11-25 10:23:43.110220] prep_total_us[54] prep_buf_alloc_us[9] prep_memcpy_us[42] prep_split_us[3] checksum_us[31] prepare_us[4] query_us[0] put_start_us[58] engine[classic] memwrite_total_us[188] memwrite_submit_us[11] memwrite_queue_us[14] memwrite_urma_us[152] memwrite_teardown_us[11] slice_count[2] memwrite_urma_min_us[148] memwrite_urma_avg_us[150] put_end_us[66] finalize_us[0] cache_invalidate_us[0] revoke_us[0] total_us[421]
+```
+
+**树结构与加和规则（写侧）**：
+
+```
+total_us
+├─ prep_total_us            = prep_buf_alloc_us + prep_memcpy_us + prep_split_us
+├─ checksum_us
+├─ prepare_us
+├─ query_us                 (upsert/upsert_from: UpsertStart RPC)
+├─ put_start_us             (put/put_from: PutStart RPC)
+├─ <传输段>
+│  ├─ engine[tent]:
+│  │    admit_us + queue_prep_us + wire_span_us + propagate_us ≈ transfer_us
+│  └─ engine[classic]: memwrite_*_us（total/submit/queue/urma/teardown）
+├─ put_end_us               (put/put_from)
+├─ finalize_us              (upsert/upsert_from)
+├─ cache_invalidate_us      (upsert/upsert_from)
+└─ revoke_us
+```
+- `size`：payload 字节（put 为 value 长度；put_from/upsert_from 为入参 size）
+- `replicas`：PutStart/UpsertStart 返回副本数
+- slice_stats 的分布字段（`*_us_p50/p95/max/sum`、`*_max`、`*_sum`）**不参与
+  主行加和**，仅聚合描述；`slow_count`/`slowest_*` 为异常定位
+- 语义对照（§14.2）：`admit=dispatch−start`、`queue_prep=first_post−dispatch`、
+  `wire_span=terminal−first_post`、`propagate=ready−terminal`
+
+#### B. 读侧每请求一行 `get_breakdown`（合并后为对方旧式行，含 A/B 分段）
+
+```
+trace_id[18446744073] get_breakdown key[bench/obj_000123] start_time[2026-11-25 10:23:41.882310] query_us[50] select_us[18] local_endpoints_us[12] select_replica_us[6] alloc_us[5] read_us[196] total_us[269] read_a_us[58] read_b_us[12] read_transfer_window_us[126] read_ab_valid[1] read_transfer_count[1] type[memory_remote] replica_count[2] selected_type[memory_remote] local_endpoint[10.20.1.7:50051] remote_endpoint[10.20.1.9:50051] status[ok]
+```
+
+**树结构（读侧）**：
+
+```
+total_us
+├─ query_us
+├─ select_us                = local_endpoints_us + select_replica_us
+├─ alloc_us
+└─ read_us                  ≈ read_a_us + read_transfer_window_us + read_b_us
+```
+- `read_a_us` = 分配完成 → 传输提交开始；`read_transfer_window_us` =
+  传输提交 → future 观察到完成；`read_b_us` = 完成 → 函数返回；
+  `read_ab_valid[1]` 表示 A/B 采样有效（请求未命中采样时 A/B 为 -1/0）
+- `type`/`selected_type` 取值：memory_local/memory_remote/local_disk_* /disk；
+  `remote_endpoint[-]` 表示无远端
+
+#### C. 伴随行（非每请求必出，按门控与阈值）
+
+- `transfer_path_trace`（`MC_TRANSFER_TRACE_MIN_BYTES>0` 且有采样时，读/写各
+  scope 一条）：`transfer_path_trace trace_id=N scope=client_get bytes=B
+  start_ns=… end_ns=… <phase>_us=… tail_us=… total_us=…`
+- `ub_task_trace`（≥ `MC_TRANSFER_TRACE_MIN_BYTES` 的大任务）：逐任务行，
+  `queue_us[avg/p50/p99/max]=a/b/c/d` 等分布
+- `ub_poller_stats`（1s 周期，采样开启时）
+- 完整字段语义见 `TRANSFER_PATH_TRACING.md`（仓库根）
+
+#### D. 门控汇总（解析器必读）
+
+| 行 | 触发条件 |
+|---|---|
+| `breakdown[op]` 主行 | `MC_HIFREQ_LOG_SAMPLE_RATE` 采样命中 **或 请求失败**（`status != ok`） |
+| `breakdown[op.slice_stats]` | 与主行同门控；`tent_timing` 为空（如 TCP rail）时不发 |
+| `breakdown[op.slice]` 明细 | 采样/失败/慢块（`wire_us > MC_UB_SLOW_SLICE_US`），≤8 行 |
+| `get_breakdown` | `breakdown_log`（store 采样）命中 |
+| `transfer_path_trace`/`ub_task_trace` | `MC_TRANSFER_TRACE_MIN_BYTES>0` 且采样命中 |
+| `ub_poller_stats` | `MC_HIFREQ_LOG_SAMPLE_RATE>0` 且 INFO 开启（1s 周期） |
