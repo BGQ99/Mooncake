@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/transport/ub/urma_adapter.h"
+#include "mooncake_logging.h"
 
 #if defined(TENT_UB_MOCK_ADAPTER) && TENT_UB_MOCK_ADAPTER
 #include "loopback_urma_adapter.h"
@@ -512,6 +513,12 @@ class RealJfc final : public Jfc {
     }
     std::mutex& pollMutex() noexcept { return poll_mutex_; }
 
+    // Scratch buffer reused across poll() calls, guarded by pollMutex(). It
+    // avoids per-poll heap allocation plus a zero-fill of the whole CR array:
+    // urma_poll_jfc() overwrites the first `count` entries, so only growth
+    // (which happens once, on the first poll) pays the value-initialization.
+    std::vector<urma_cr_t>& pollScratch() noexcept { return poll_scratch_; }
+
     // Callers hold pollMutex(). Markers must survive a failed quiesce call:
     // another normal poller may consume FLUSH_ERR_DONE before shutdown retries
     // the same Jetty.
@@ -613,6 +620,7 @@ class RealJfc final : public Jfc {
     urma_jfr_t* receiver_jfr_ = nullptr;
     std::mutex poll_mutex_;
     std::unordered_set<uint32_t> flush_done_jetty_ids_;
+    std::vector<urma_cr_t> poll_scratch_;
 
     struct InflightSegments {
         LocalSegmentPtr local;
@@ -898,11 +906,11 @@ class RealJetty final : public Jetty {
         needs_native_unbind_ =
             context_->transportMode() == TransportMode::kRc;
         state_ = State::BOUND;
-        LOG(INFO) << "TENT UB rjetty ready local_jetty=" << id()
-                  << " remote_jetty=" << remote_info.id
-                  << " mode="
-                  << transportModeName(context_->transportMode())
-                  << " native_bind=" << needs_native_unbind_;
+        MC_LOG_SAMPLED(INFO)
+            << "TENT UB rjetty ready local_jetty=" << id()
+            << " remote_jetty=" << remote_info.id
+            << " mode=" << transportModeName(context_->transportMode())
+            << " native_bind=" << needs_native_unbind_;
         return Status::OK();
     }
 
@@ -1420,9 +1428,9 @@ class RealUrmaAdapter final : public UrmaAdapter {
                 "URMA segment context exceeds the wire size limit");
         }
 
-        LOG(INFO) << "UB_SEG_TOKEN_ID token_id_valid=1"
-                  << " va=0x" << std::hex << address << " len=0x" << length
-                  << std::dec;
+        MC_LOG_SAMPLED(INFO) << "UB_SEG_TOKEN_ID token_id_valid=1"
+                             << " va=0x" << std::hex << address << " len=0x"
+                             << length << std::dec;
 
         SegmentDescriptor descriptor;
         descriptor.urma_api_version = URMA_API_VERSION;
@@ -1717,7 +1725,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
         if (requests.empty()) return Status::OK();
 
         struct NativeWorkRequest {
-            urma_jfs_wr_t wr{};
+            bondp_jfs_wr_t extended{};
             urma_sge_t local_sge{};
             urma_sge_t remote_sge{};
         };
@@ -1760,6 +1768,17 @@ class RealUrmaAdapter final : public UrmaAdapter {
             }
 
             NativeWorkRequest& native = native_requests[i];
+            auto& wr = native.extended.base;
+            if (request.chip_affinity) {
+                if (!isBondingDevice(real_jetty->context()->deviceInfo()) ||
+                    request.src_chip_id == 0 || request.src_chip_id == 0xff ||
+                    request.dst_chip_id == 0 || request.dst_chip_id == 0xff) {
+                    return Status::InvalidArgument("Invalid UB chip affinity");
+                }
+                wr.flag.bs.has_drv_ext = 1;
+                native.extended.src_chip_id = request.src_chip_id;
+                native.extended.dst_chip_id = request.dst_chip_id;
+            }
             native.local_sge.addr = request.local_address;
             native.local_sge.len = static_cast<uint32_t>(request.length);
             native.local_sge.tseg = local->native();
@@ -1767,23 +1786,23 @@ class RealUrmaAdapter final : public UrmaAdapter {
             native.remote_sge.len = static_cast<uint32_t>(request.length);
             native.remote_sge.tseg = remote->native();
 
-            native.wr.opcode = request.operation == Operation::READ
-                                   ? URMA_OPC_READ
-                                   : URMA_OPC_WRITE;
-            native.wr.flag.bs.complete_enable = 1;
-            native.wr.tjetty = real_jetty->remote();
-            native.wr.user_ctx = request.token;
+            wr.opcode = request.operation == Operation::READ ? URMA_OPC_READ
+                                                           : URMA_OPC_WRITE;
+            wr.flag.bs.complete_enable = 1;
+            wr.tjetty = real_jetty->remote();
+            wr.user_ctx = request.token;
             if (request.operation == Operation::READ) {
-                native.wr.rw.src.sge = &native.remote_sge;
-                native.wr.rw.dst.sge = &native.local_sge;
+                wr.rw.src.sge = &native.remote_sge;
+                wr.rw.dst.sge = &native.local_sge;
             } else {
-                native.wr.rw.src.sge = &native.local_sge;
-                native.wr.rw.dst.sge = &native.remote_sge;
+                wr.rw.src.sge = &native.local_sge;
+                wr.rw.dst.sge = &native.remote_sge;
             }
-            native.wr.rw.src.num_sge = 1;
-            native.wr.rw.dst.num_sge = 1;
-            native.wr.next =
-                i + 1 == requests.size() ? nullptr : &native_requests[i + 1].wr;
+            wr.rw.src.num_sge = 1;
+            wr.rw.dst.num_sge = 1;
+            wr.next = i + 1 == requests.size()
+                          ? nullptr
+                          : &native_requests[i + 1].extended.base;
         }
 
         // Retain both segment handles before crossing the native post
@@ -1795,14 +1814,14 @@ class RealUrmaAdapter final : public UrmaAdapter {
 
         urma_jfs_wr_t* bad_wr = nullptr;
         const int rc = urma_post_jetty_send_wr(
-            real_jetty->native(), &native_requests.front().wr, &bad_wr);
+            real_jetty->native(), &native_requests.front().extended.base, &bad_wr);
         if (rc == URMA_SUCCESS) {
             posted_count = requests.size();
             return Status::OK();
         }
         if (bad_wr != nullptr) {
             for (size_t i = 0; i < native_requests.size(); ++i) {
-                if (bad_wr == &native_requests[i].wr) {
+                if (bad_wr == &native_requests[i].extended.base) {
                     posted_count = i;
                     break;
                 }
@@ -1826,8 +1845,13 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return Status::InvalidArgument("invalid maximum completion count");
         }
 
-        std::vector<urma_cr_t> native_completions(max_completions);
+        // Take the scratch under the same lock that serializes the poll:
+        // only the first poll (or a larger max_completions) allocates.
         std::lock_guard<std::mutex> lock(real_jfc->pollMutex());
+        auto& native_completions = real_jfc->pollScratch();
+        if (native_completions.size() < max_completions) {
+            native_completions.resize(max_completions);
+        }
         const int count = urma_poll_jfc(real_jfc->nativeSendJfc(),
                                         static_cast<int>(max_completions),
                                         native_completions.data());

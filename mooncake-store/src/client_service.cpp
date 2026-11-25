@@ -2126,7 +2126,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return {};
         }
         if (!expected_checksum.has_value()) {
-            VLOG(1) << "object_checksum_absent key=" << object_key;
+            MC_VLOG(1) << "object_checksum_absent key=" << object_key;
             return {};
         }
 
@@ -2155,6 +2155,11 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
     tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                               const QueryResult& query_result,
                                               std::vector<Slice>& slices) {
+        uint64_t path_bytes = 0;
+        if (SampleStoreTransferTrace()) {
+            for (const auto& slice : slices) path_bytes += slice.size;
+        }
+        ScopedTransferPathTrace path_trace("client_get", path_bytes);
         // 编排层整窗：GET_INTERNAL_* 六段之和与本窗的差值即编排层占比
         SpDiag::PerfPoint pt_full(PerfKey::GET_SINGLE_FULL,
                                   SpDiag::PerfLevel::KEY_MODULE);
@@ -2179,6 +2184,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             }
         }
 
+        path_trace.mark("select_replica");
         // Check local hot cache and update replica descriptor if cache hit
         bool cache_used = false;
         if (hot_cache_ && replica.is_memory_replica()) {
@@ -2197,6 +2203,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return tl::unexpected(ErrorCode::INVALID_REPLICA);
         }
 
+        path_trace.mark("cache_and_validate");
         auto t0_get = std::chrono::steady_clock::now();
         if (replica.is_dfs_replica()) {
             err = ReadDfsReplica(object_key, replica, slices);
@@ -2205,6 +2212,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                                query_result.vsegment_layouts.get());
         }
 
+        path_trace.mark("transfer_read");
         // Release the cache block after transfer completes (memcpy is done)
         if (hot_cache_ && cache_used) {
             SpDiag::PerfPoint pt_release(PerfKey::GET_SINGLE_RELEASE_CACHE,
@@ -2230,6 +2238,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return tl::unexpected(err);
         }
 
+        path_trace.mark("release_cache_and_metrics");
         auto checksum_result = VerifyObjectChecksum(
             object_key, slices, calculate_total_size(replica),
             query_result.object_checksum);
@@ -2243,6 +2252,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return tl::unexpected(checksum_result.error());
         }
 
+        path_trace.mark("checksum");
         // Frequency admission: only promote frequently accessed keys to hot
         // cache. Skip when cache_used — data was already served from local
         // cache, no need to re-promote or increment the CMS counter.
@@ -2264,8 +2274,8 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         }
         // Log cache hit statistics
         if (hot_cache_ && replica.is_memory_replica()) {
-            VLOG(1) << "Get completed: key=" << object_key
-                    << " cache_hit=" << (cache_used ? 1 : 0);
+            MC_VLOG(1) << "Get completed: key=" << object_key
+                       << " cache_hit=" << (cache_used ? 1 : 0);
         }
 
         pt_full.End(0);
@@ -2451,8 +2461,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         } else {
             for (size_t idx = 0; idx < op.key_indexes.size(); ++idx) {
                 auto index = op.key_indexes[idx];
-                VLOG(1) << "Transfer completed successfully for key: "
-                        << object_keys[index];
+                MC_VLOG(1) << "Transfer completed successfully for key: "
+                           << object_keys[index];
 
                 // Release the cache block after transfer completes (memcpy is
                 // done)
@@ -2798,9 +2808,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 continue;
             }
 
-            VLOG(1) << "Submitted transfer for key " << key
-                    << " using strategy: "
-                    << static_cast<int>(future->strategy());
+            MC_VLOG(1) << "Submitted transfer for key " << key
+                       << " using strategy: "
+                       << static_cast<int>(future->strategy());
 
             pending_transfers.emplace_back(i, key, std::move(*future), replica,
                                            cache_used);
@@ -2836,8 +2846,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                                group.replicas[j],
                                                group.cache_used[j]);
             }
-            VLOG(1) << "Submitted batch read of " << group.indexes.size()
-                    << " keys from " << endpoint;
+            MC_VLOG(1) << "Submitted batch read of " << group.indexes.size()
+                       << " keys from " << endpoint;
         }
 
         if (!dfs_read_requests.empty()) {
@@ -2911,11 +2921,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                         static_cast<int64_t>(dfs_success_bytes),
                                         dfs_read_latency_us);
             }
-            VLOG(1) << "DFS batch read finished, action=batch_read, requested="
-                    << dfs_read_requests.size()
-                    << ", succeeded=" << dfs_success_keys
-                    << ", bytes=" << dfs_success_bytes
-                    << ", latency_us=" << dfs_read_latency_us;
+            MC_VLOG(1)
+                << "DFS batch read finished, action=batch_read, requested="
+                << dfs_read_requests.size()
+                << ", succeeded=" << dfs_success_keys
+                << ", bytes=" << dfs_success_bytes
+                << ", latency_us=" << dfs_read_latency_us;
         }
 
         // Wait for all transfers to complete
@@ -3134,7 +3145,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                            << " with error: " << static_cast<int>(result);
                 results[index] = tl::unexpected(result);
             } else {
-                VLOG(1) << "Transfer completed successfully for key: " << key;
+                MC_VLOG(1) << "Transfer completed successfully for key: "
+                           << key;
 
                 auto slices_it = slices.find(key);
                 if (slices_it == slices.end()) {
@@ -3377,11 +3389,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
 
         // Log overall cache hit statistics for the entire batch
         if (hot_cache_) {
-            VLOG(1) << "BatchGet completed: num_keys=" << object_keys.size()
-                    << " total_cache_hits=" << total_cache_hits;
+            MC_VLOG(1) << "BatchGet completed: num_keys=" << object_keys.size()
+                       << " total_cache_hits=" << total_cache_hits;
         } else {
-            VLOG(1) << "BatchGet completed for " << object_keys.size()
-                    << " keys";
+            MC_VLOG(1) << "BatchGet completed for " << object_keys.size()
+                       << " keys";
         }
         pt_full.End(std::any_of(results.begin(), results.end(),
                                 [](const auto& r) { return !r; })
@@ -3461,7 +3473,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
         const bool breakdown_log =
             ShouldSampleStoreTransferDiagnostics(trace_id);
-        const auto breakdown_start =
+        const auto breakdown_start = std::chrono::steady_clock::now();
+        const auto stash_us = [](auto d) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(d)
+                .count();
+        };
             breakdown_log ? std::chrono::steady_clock::now()
                           : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
@@ -3484,7 +3500,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
             object_checksum = *checksum_result;
         }
-        if (breakdown_log) checksum_end = std::chrono::steady_clock::now();
+        checksum_end = std::chrono::steady_clock::now();
+        g_request_timing.checksum_us =
+            stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3501,7 +3519,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
-        if (breakdown_log) prepare_end = std::chrono::steady_clock::now();
+        prepare_end = std::chrono::steady_clock::now();
+        g_request_timing.prepare_us =
+            stash_us(prepare_end - checksum_end);
 
         // Start put operation
         SpDiag::PerfPoint pt_start(PerfKey::PUT_SINGLE_PUT_START,
@@ -3517,11 +3537,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 master_client_.PutStart(key, slice_lengths, client_cfg);
         }
         pt_start.End(start_result ? 0 : -1);
-        if (breakdown_log) put_start_end = std::chrono::steady_clock::now();
+        put_start_end = std::chrono::steady_clock::now();
+        g_request_timing.put_start_us =
+            stash_us(put_start_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
-                VLOG(1) << "object_already_exists key=" << key;
+                MC_VLOG(1) << "object_already_exists key=" << key;
                 pt_full.End(0);
                 return {};
             }
@@ -3537,6 +3559,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         }
 
         PutStartResult& put_start = start_result.value();
+        g_request_timing.replicas = put_start.replicas.size();
         ReplicaTransferSummary transfer_summary;
         for (const auto& replica : put_start.replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
@@ -3608,8 +3631,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             // replica failed first. Without this counter the write simply
             // disappears: no error is recorded against DFS and no I/O is
             // attempted. Counted per key, matching SubmitDfsWrites.
-            VLOG(1) << "Skipping DFS write, action=skip, key=" << key
-                    << ", reason=non_dfs_transfer_failed";
+            MC_VLOG(1) << "Skipping DFS write, action=skip, key=" << key
+                       << ", reason=non_dfs_transfer_failed";
             if (auto* dfs_metric = GetDfsMetricPtr()) {
                 dfs_metric->RecordSkippedWrites(1);
             }
@@ -3622,7 +3645,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (metrics_) {
             metrics_->transfer_metric.put_latency_us.observe(us_put);
         }
-        if (breakdown_log) transfer_end = std::chrono::steady_clock::now();
+        transfer_end = std::chrono::steady_clock::now();
+        g_request_timing.transfer_us =
+            stash_us(transfer_end - put_start_end);
 
         // 方案二被动层：上报坏端点（不改变写语义——FLEXIBLE 部分成功仍成功）。
         // 放在 put_latency 指标采集之后，避免上报 RPC 耗时污染写延迟统计。
@@ -3646,7 +3671,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 return tl::unexpected(err);
             }
         }
-        if (breakdown_log) put_end_end = std::chrono::steady_clock::now();
+        put_end_end = std::chrono::steady_clock::now();
+        g_request_timing.put_end_us =
+            stash_us(put_end_end - transfer_end);
 
         if (finalize_decision.revoke_type.has_value()) {
             SpDiag::PerfPoint pt_revoke(PerfKey::PUT_SINGLE_PUT_REVOKE,
@@ -3661,7 +3688,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 return tl::unexpected(revoke_result.error());
             }
         }
-        if (breakdown_log) revoke_end = std::chrono::steady_clock::now();
+        revoke_end = std::chrono::steady_clock::now();
+        g_request_timing.revoke_us =
+            stash_us(revoke_end - put_end_end);
 
         if (!finalize_decision.success) {
             pt_full.End(-1);
@@ -3761,7 +3790,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         const bool breakdown_log =
             enable_upsert_from_diagnostics &&
             mooncake::logging::ShouldSampleHiFreqLog(trace_id);
-        const auto breakdown_start =
+        const auto breakdown_start = std::chrono::steady_clock::now();
+        const auto stash_us = [](auto d) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(d)
+                .count();
+        };
             breakdown_log ? std::chrono::steady_clock::now()
                           : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
@@ -3780,7 +3813,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
             object_checksum = *checksum_result;
         }
-        if (breakdown_log) checksum_end = std::chrono::steady_clock::now();
+        checksum_end = std::chrono::steady_clock::now();
+        g_request_timing.checksum_us =
+            stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3797,7 +3832,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
-        if (breakdown_log) prepare_end = std::chrono::steady_clock::now();
+        prepare_end = std::chrono::steady_clock::now();
+        g_request_timing.prepare_us =
+            stash_us(prepare_end - checksum_end);
 
         // Start upsert operation
         SpDiag::PerfPoint pt_query(PerfKey::UPSERT_FROM_INTERNAL_QUERY,
@@ -3808,7 +3845,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (enable_upsert_from_diagnostics) {
             pt_query.End(start_result ? 0 : -1);
         }
-        if (breakdown_log) query_end = std::chrono::steady_clock::now();
+        query_end = std::chrono::steady_clock::now();
+        g_request_timing.query_us =
+            stash_us(query_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -3829,6 +3868,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
 
         // Record transfer latency
         PutStartResult& upsert_start = start_result.value();
+        g_request_timing.replicas = upsert_start.replicas.size();
         auto t0 = std::chrono::steady_clock::now();
 
         // Handle disk replicas first
@@ -3886,8 +3926,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             // allocated but a peer replica failed first, so no I/O is attempted
             // and no DFS error is recorded. Counted per key, matching
             // SubmitDfsWrites.
-            VLOG(1) << "Skipping DFS write, action=skip, key=" << key
-                    << ", reason=non_dfs_transfer_failed";
+            MC_VLOG(1) << "Skipping DFS write, action=skip, key=" << key
+                       << ", reason=non_dfs_transfer_failed";
             if (auto* dfs_metric = GetDfsMetricPtr()) {
                 dfs_metric->RecordSkippedWrites(1);
             }
@@ -3899,7 +3939,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (metrics_) {
             metrics_->transfer_metric.put_latency_us.observe(us);
         }
-        if (breakdown_log) transfer_end = std::chrono::steady_clock::now();
+        transfer_end = std::chrono::steady_clock::now();
+        g_request_timing.transfer_us =
+            stash_us(transfer_end - query_end);
 
         ReportFailedEndpointsToMasters(failed_endpoints);
         const auto finalize_decision =
@@ -3926,6 +3968,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return tl::unexpected(finalize_decision.error);
         }
 
+        finalize_end = std::chrono::steady_clock::now();
+        g_request_timing.finalize_us =
+            stash_us(finalize_end - transfer_end);
         // Success-side invalidation: a concurrent read between the pre-upsert
         // RemoveHotKey() and UpsertEnd could have read the old value and
         // submitted an async hot-cache fill with a still-valid token.
@@ -3934,8 +3979,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         if (hot_cache_) {
             hot_cache_->RemoveHotKey(key);
         }
+        cache_invalidate_end = std::chrono::steady_clock::now();
+        g_request_timing.cache_invalidate_us =
+            stash_us(cache_invalidate_end - finalize_end);
         if (breakdown_log) {
-            cache_invalidate_end = std::chrono::steady_clock::now();
             auto elapsed_us = [](auto begin, auto end) {
                 return std::chrono::duration_cast<std::chrono::microseconds>(
                            end - begin)
@@ -4397,8 +4444,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 }
                 // Operation continues to next stage - result remains
                 // INTERNAL_ERROR until fully successful
-                VLOG(1) << "Successfully started put for key " << op.key
-                        << " with " << op.replicas.size() << " replicas";
+                MC_VLOG(1) << "Successfully started put for key " << op.key
+                           << " with " << op.replicas.size() << " replicas";
             }
         }
 
@@ -4512,8 +4559,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                         "requested replica policy");
                     continue;
                 }
-                VLOG(1) << "Successfully started upsert for key " << op.key
-                        << " with " << op.replicas.size() << " replicas";
+                MC_VLOG(1) << "Successfully started upsert for key " << op.key
+                           << " with " << op.replicas.size() << " replicas";
             }
         }
     }
@@ -4701,8 +4748,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 }
             }
 
-            VLOG(1) << "Submitted " << op.pending_transfers.size()
-                    << " transfers for key " << op.key;
+            MC_VLOG(1) << "Submitted " << op.pending_transfers.size()
+                       << " transfers for key " << op.key;
         }
 
         for (auto& [endpoint, group] : target_groups) {
@@ -4722,8 +4769,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     ReplicaType::MEMORY, false, submit_result->share(),
                     std::vector<std::string>{endpoint});
             }
-            VLOG(1) << "Submitted batch write of " << group.ops.size()
-                    << " replicas to " << endpoint;
+            MC_VLOG(1) << "Submitted batch write of " << group.ops.size()
+                       << " replicas to " << endpoint;
         }
         const bool any_error =
             std::any_of(ops.begin(), ops.end(), [](const PutOperation& op) {
@@ -4771,14 +4818,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 }
             }
 
-            VLOG(1) << "Transfers finished for key " << op.key
-                    << ", success(mem="
-                    << op.transfer_summary.successful_memory_transfers
-                    << ", nof=" << op.transfer_summary.successful_nof_transfers
-                    << "), fail(mem="
-                    << op.transfer_summary.failed_memory_transfers
-                    << ", nof=" << op.transfer_summary.failed_nof_transfers
-                    << ")";
+            MC_VLOG(1) << "Transfers finished for key " << op.key
+                       << ", success(mem="
+                       << op.transfer_summary.successful_memory_transfers
+                       << ", nof="
+                       << op.transfer_summary.successful_nof_transfers
+                       << "), fail(mem="
+                       << op.transfer_summary.failed_memory_transfers
+                       << ", nof=" << op.transfer_summary.failed_nof_transfers
+                       << ")";
         }
         const bool any_error =
             std::any_of(ops.begin(), ops.end(), [](const PutOperation& op) {
@@ -4929,10 +4977,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                      static_cast<int64_t>(success_bytes),
                                      write_latency_us);
         }
-        VLOG(1) << "DFS batch write finished, action=write, requested="
-                << requests.size() << ", succeeded=" << success_keys
-                << ", bytes=" << success_bytes
-                << ", latency_us=" << write_latency_us;
+        MC_VLOG(1) << "DFS batch write finished, action=write, requested="
+                   << requests.size() << ", succeeded=" << success_keys
+                   << ", bytes=" << success_bytes
+                   << ", latency_us=" << write_latency_us;
 
         for (auto& buffer : staging_buffers) {
             pinned_buffer_pool_->Release(std::move(buffer));
@@ -4960,8 +5008,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             // attempted.
             if (!NonDfsTransfersSucceeded(op.transfer_summary)) {
                 ++skipped_writes;
-                VLOG(1) << "Skipping DFS write, action=skip, key=" << op.key
-                        << ", reason=non_dfs_transfer_failed";
+                MC_VLOG(1) << "Skipping DFS write, action=skip, key=" << op.key
+                           << ", reason=non_dfs_transfer_failed";
                 continue;
             }
 
@@ -5296,8 +5344,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         ops[op_idx].SetSuccess();
                         finalized_keys.emplace_back(
                             successful_object_metas[i].key);
-                        VLOG(1) << "Successfully completed upsert for key "
-                                << successful_object_metas[i].key;
+                        MC_VLOG(1) << "Successfully completed upsert for key "
+                                   << successful_object_metas[i].key;
                     }
                 }
             }
@@ -5397,8 +5445,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 }
             } else {
                 ++succeeded_count;
-                VLOG(1) << "Operation for key " << op.key
-                        << " completed successfully";
+                MC_VLOG(1) << "Operation for key " << op.key
+                           << " completed successfully";
             }
         }
         if (no_available_handle_count > 0) {
@@ -5441,8 +5489,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 continue;
             }
             op.slices = std::move(*staged_slices);
-            VLOG(1) << "Staged write buffers for non-local replica, key="
-                    << op.key;
+            MC_VLOG(1) << "Staged write buffers for non-local replica, key="
+                       << op.key;
         }
     }
 
@@ -6423,7 +6471,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                                      retry_left - 1);
                     });
                 } catch (const std::runtime_error& e) {
-                    VLOG(1)
+                    MC_VLOG(1)
                         << "Skip graceful unmount retry enqueue: " << e.what();
                 }
             } else {
@@ -6657,7 +6705,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 LOG(ERROR) << "Failed to submit transfer operation";
                 return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
             }
-            VLOG(1) << "Using transfer strategy: " << future->strategy();
+            MC_VLOG(1) << "Using transfer strategy: " << future->strategy();
             auto result = future->get();
             if (result != ErrorCode::OK) {
                 LOG(ERROR) << "Transfer failed, error code is " << result;
@@ -6852,7 +6900,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     }
                 }
                 if (dual_delivery_count > 0 || unresolved_count > 0) {
-                    VLOG(1)
+                    MC_VLOG(1)
                         << "NotifyOffloadSuccessRouted: tasks=" << tasks.size()
                         << " dual_delivery=" << dual_delivery_count
                         << " unresolved=" << unresolved_count;
@@ -7435,9 +7483,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                     if (!evict_results[i]) {
                                         if (evict_results[i].error() ==
                                             ErrorCode::OBJECT_NOT_FOUND) {
-                                            VLOG(1) << "Master no longer "
-                                                       "tracks evicted key: "
-                                                    << evicted_keys[i];
+                                            MC_VLOG(1) << "Master no longer "
+                                                          "tracks evicted key: "
+                                                       << evicted_keys[i];
                                             continue;
                                         }
                                         LOG(WARNING)
@@ -7506,7 +7554,7 @@ tl::expected<TransferFuture, ErrorCode> Client::SubmitSingleTransfer(
         return tl::unexpected(ErrorCode::TRANSFER_FAIL);
     }
 
-    VLOG(1) << "Using transfer strategy: " << future->strategy();
+    MC_VLOG(1) << "Using transfer strategy: " << future->strategy();
 
     return std::move(*future);
 }
@@ -7516,6 +7564,11 @@ ErrorCode Client::TransferData(
     TransferRequest::OpCode op_code, TransferIntent intent,
     std::set<std::string>* failed_endpoints,
     const std::vector<VSegmentLayoutEntry>* layouts) {
+    uint64_t path_bytes = 0;
+    if (SampleStoreTransferTrace()) {
+        for (const auto& slice : slices) path_bytes += slice.size;
+    }
+    ScopedTransferPathTrace path_trace("client_transfer_data", path_bytes);
     if (!transfer_submitter_) return ErrorCode::INVALID_PARAMS;
     // NoF per-transfer breakdown is opt-in because emitting it before this
     // function returns directly inflates caller-observed read latency.
@@ -7589,9 +7642,11 @@ ErrorCode Client::TransferData(
     const TransferStrategy strategy = future->strategy();
     VLOG(1) << "Using transfer strategy: " << strategy;
 
+    path_trace.mark("plan_and_submit");
     pt_wait.Start();
     if (is_vsegment) pt_vsegment_wait.Start();
     const auto result = future->get();
+    path_trace.mark("future_get");
     const auto wait_end =
         breakdown_log ? std::chrono::steady_clock::now()
                       : std::chrono::steady_clock::time_point{};
@@ -7634,6 +7689,7 @@ ErrorCode Client::TransferData(
                 << " total_us=" << elapsed_us(transfer_start, wait_end)
                 << " status=" << static_cast<int>(result);
     }
+    path_trace.mark("diagnostics_and_finish");
     return result;
 }
 
@@ -7966,7 +8022,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         return ErrorCode::TRANSFER_FAIL;
                     }
 
-                    VLOG(1)
+                    MC_VLOG(1)
                         << "Using transfer strategy: " << future->strategy();
 
                     return future->get();
@@ -8045,7 +8101,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         return ErrorCode::TRANSFER_FAIL;
                     }
 
-                    VLOG(1)
+                    MC_VLOG(1)
                         << "Using transfer strategy: " << future->strategy();
                     return future->get();
                 }
@@ -8154,10 +8210,10 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                             1, static_cast<int64_t>(desc.object_size),
                             read_latency_us);
                     }
-                    VLOG(1) << "DFS read finished, action=read, key=" << key
-                            << ", offset=" << desc.offset
-                            << ", size=" << desc.object_size
-                            << ", latency_us=" << read_latency_us;
+                    MC_VLOG(1) << "DFS read finished, action=read, key=" << key
+                               << ", offset=" << desc.offset
+                               << ", size=" << desc.object_size
+                               << ", latency_us=" << read_latency_us;
                     return ErrorCode::OK;
                 }
 
@@ -8186,7 +8242,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                             << key << ", replica_id=" << replica_descriptor.id
                             << ", error=" << toString(evicted.error());
                     } else if (!*evicted) {
-                        VLOG(1)
+                        MC_VLOG(1)
                             << "KVCS replica was replaced before miss "
                                "reconciliation, key="
                             << key << ", replica_id=" << replica_descriptor.id;
@@ -8533,9 +8589,10 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         }
                         auto ping_result = master_client_.PingTo(addr);
                         if (!ping_result) {
-                            VLOG(1) << "HeartbeatAllSubmasters: ping submaster "
-                                       "failed addr="
-                                    << addr << " error=" << ping_result.error();
+                            MC_VLOG(1)
+                                << "HeartbeatAllSubmasters: ping submaster "
+                                   "failed addr="
+                                << addr << " error=" << ping_result.error();
                             continue;
                         }
                         if (ping_result.value().client_status ==

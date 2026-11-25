@@ -1390,6 +1390,16 @@ remove 族为薄行：`breakdown[remove]`、`breakdown[batchRemove]`，仅含
 - 旧的 `transfer_member_latency` 已删除，逐 slice 信息由
   `breakdown[<op>.slice]` 提供。
 
+### 14.7 与 yuanhao 打点体系合并后的说明
+
+读侧（get_buffer）请求日志采用对方旧式 `get_breakdown` 行（含 A/B 分段
+`read_a_us/read_b_us/read_transfer_window_us/read_ab_valid/read_transfer_count`），
+以及路径级 `transfer_path_trace`（scope=client_get / client_transfer_data /
+get_buffer_read）、任务级 `ub_task_trace`、`ub_poller_stats`——字段语义见
+仓库内 `TRANSFER_PATH_TRACING.md`。写侧（put/put_from/upsert/upsert_from）
+保留本节的 `breakdown[op]` 统一树。`get_breakdown`→`breakdown[get_buffer]`
+的改名映射（§14.5）暂缓，读侧后续再统一。
+
 ### 14.7 TENT 引擎（UB rail）打点差异
 
 `MC_USE_TENT=1`（或 `MC_USE_TEV1=1`）时进程改用 TENT 运行时；同一进程内
@@ -1433,6 +1443,10 @@ MC_UB_SLOW_SLICE_US` 的 slice 才发，**上限 8 行**（按 wire 降序），
 - TENT `queue_us` 扩展语义（含 admission/dispatch/prepare）已由
   `admit_us`/`queue_prep_us` 拆分，不再单列
 
-**开销**：为让 prepare 子阶段常开，worker 对每个 slice 无条件记录 3 个
-时间戳（3 次 clock 读 + 原子写，约 ~100ns/slice；128 slice ≈ ~13µs/请求）。
-统计行为单行输出，明细行按阈值触发。
+**开销与门控**：slice 级 prepare/完成检查点由 `ubTaskTraceClocksEnabled()`
+门控（需 `MC_TRANSFER_TRACE_MIN_BYTES>0` 且 `MC_HIFREQ_LOG_SAMPLE_RATE>0`
+且 INFO 开启）——未开时零时钟读取。因此 `breakdown[op.slice_stats]` 的
+`slice_queue_us` / `prep_*` / `post_call_us` 字段在门控关闭时为 **-1/0**
+（wire 用 posted/terminal，为基础字段，恒有效）；主行四相位
+（admit/queue_prep/wire_span/propagate）不受门控影响。统计行为单行输出，
+明细行按 `MC_UB_SLOW_SLICE_US` 阈值触发。
