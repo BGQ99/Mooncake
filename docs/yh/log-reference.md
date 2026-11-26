@@ -54,7 +54,7 @@ real_client::get_buffer
   │   ├ query_success
   │   ├ replica_selected
   │   ├ [SSD 路径] ssd_read_detail
-  │   ├ get_breakdown
+  │   ├ breakdown[get_buffer]
   │   └ [慢操作] get_buffer_slow
   ├ client_service::Get
   │   └ transfer_read_completed
@@ -70,19 +70,20 @@ real_client::get_buffer
 | `query_success` | INFO | `query_success key[{key}] replicas[{n}]` | Master 查询成功，返回 n 个副本 |
 | `replica_selected` | INFO | `replica_selected key[{key}] type[{type}] endpoint[{ip:port}] size[{bytes}]` | Memory/LocalDisk 副本选中，含 endpoint |
 | `replica_selected` | INFO | `replica_selected key[{key}] type[{type}] file_path[{path}] size[{bytes}]` | Disk 副本选中，含文件路径 |
-| `get_breakdown` | INFO | `get_breakdown key[{key}] query_us[{t1}] select_us[{t2}] alloc_us[{t3}] read_us[{t4}] total_us[{total}] type[{type}] status[{status}]` | 分阶段耗时汇总 |
+| `breakdown[get_buffer]` | INFO | `breakdown[get_buffer] key[{key}] status[{status}] size[{bytes}] ... query_total_us ... query_route_us ... query_rpc_us ... total_us[...]`（完整字段与树见 §14.8-B） | 分阶段耗时汇总；失败一律发射 |
 
-**`get_breakdown` 字段说明：**
+**`breakdown[get_buffer]` 字段说明（速查；权威定义见 §14.2/§14.3）：**
 
 | 字段 | 含义 |
 |------|------|
-| `query_us` | Master 查询耗时（微秒） |
-| `select_us` | 副本选择耗时 |
-| `alloc_us` | 缓冲区分配耗时 |
-| `read_us` | 数据读取耗时（RDMA/文件IO/SSD RPC） |
+| `query_total_us` | Master 查询总耗时（含重路由/重试） |
+| `query_route_us` / `query_rpc_us` / `query_retry_us` | 查询的 L2 下钻（路由 / 首次 RPC / 重试，多次查询累加） |
+| `select_us` | 副本选择耗时（= local_endpoints_us + select_replica_us） |
+| `buf_alloc_us` | 缓冲区分配耗时 |
+| `read_us` | 数据读取耗时（RDMA/文件IO/SSD RPC，两种引擎通用） |
 | `total_us` | 总耗时 |
-| `type` | 副本类型：`memory_local` / `memory_remote` / `local_disk_local` / `local_disk_remote` / `disk` |
-| `status` | 结果：`read_ok` / `read_fail` / `ssd_ok` / `ssd_fail` |
+| `type` | 副本类型：`memory_local` / `memory_remote` / `local_disk_local` / `local_disk_remote` / `disk` / `dfs` |
+| `status` | 成功为 `ok`；失败为错误名（OBJECT_NOT_FOUND / EMPTY_REPLICA_LIST / NO_USABLE_REPLICA / …） |
 
 ### 1.2 传输服务层 — `client_service.cpp::Get`
 
@@ -148,7 +149,7 @@ store_py::get_batch
   │   ├ batch_query_result
   │   ├ [逐 key] replica_selected (无此日志，batch 不逐 key 输出)
   │   ├ [SSD 路径] ssd_read_detail
-  │   ├ batch_get_breakdown
+  │   ├ breakdown[batch_get]
   │   └ [慢操作] batch_get_buffer_slow
   ├ client_service::BatchGet
   │   └ batch_get_transfer_complete
@@ -171,13 +172,14 @@ store_py::get_batch
 | 关键字 | 级别 | 格式 | 说明 |
 |--------|------|------|------|
 | `batch_query_result` | INFO | `batch_query_result num_keys[{n}] num_found[{f}]` | 批量查询结果，f 为找到的 key 数 |
-| `batch_get_breakdown` | INFO | `batch_get_breakdown num_keys[{n}] query_us[{t1}] prep_us[{t2}] read_us[{t3}] total_us[{total}] batch_get_ops[{m}] ssd_offload_ops[{s}] success[{ok}]` | 分阶段耗时汇总 |
+| `breakdown[batch_get]` | INFO | `breakdown[batch_get] num_keys[{n}] start_time[...] query_us[{t1}] query_route_us[...] query_rpc_us[...] query_retry_us[...] prep_us[{t2}] read_us[{t3}] total_us[{total}] batch_get_ops[{m}] ssd_offload_ops[{s}] success[{ok}] replicas[...]` | 分阶段耗时汇总 |
 
-**`batch_get_breakdown` 字段说明：**
+**`breakdown[batch_get]` 字段说明：**
 
 | 字段 | 含义 |
 |------|------|
 | `query_us` | 批量 Master 查询耗时 |
+| `query_route_us` / `query_rpc_us` / `query_retry_us` | 批量查询的 L2 下钻（路由分组 / 批量 RPC / 重试，按 submaster 累加） |
 | `prep_us` | 准备阶段耗时（副本选择 + 缓冲区分配，逐 key 循环） |
 | `read_us` | 数据读取耗时（BatchGet + SSD RPC） |
 | `total_us` | 总耗时 |
@@ -219,7 +221,7 @@ real_client::get_into
   │   ├ [MEMORY/DISK] client_service::Get
   │   ├ [LOCAL_DISK] ssd_read_detail
   │   └ [失败] SSD/DISK/scatter/Get error
-  ├ get_into_breakdown
+  ├ breakdown[get_into]
   └ [慢操作] get_into_slow
 ```
 
@@ -230,15 +232,16 @@ real_client::get_into
 | `query_success` | INFO | `query_success key[{key}] replicas[{n}]` | Master 查询成功，返回 n 个副本 |
 | `replica_selected` | INFO | `replica_selected key[{key}] type[{type}] endpoint[{ip:port}] size[{bytes}]` | Memory/LocalDisk 副本选中，含 endpoint |
 | `replica_selected` | INFO | `replica_selected key[{key}] type[{type}] file_path[{path}] size[{bytes}]` | Disk 副本选中，含文件路径 |
-| `get_into_breakdown` | INFO | `get_into_breakdown key[{key}] query_us[{t1}] select_us[{t2}] read_us[{t3}] total_us[{total}] type[{type}] mode[{mode}] status[{status}]` | 分阶段耗时汇总 |
-| `get_into_breakdown` | INFO | `get_into_breakdown key[{key}] query_us[0] select_us[0] read_us[0] total_us[{total}] type[unknown] mode[unknown] status[{error}]` | metadata 查询/选副本失败时的汇总 |
+| `breakdown[get_into]` | INFO | `breakdown[get_into] key[{key}] start_time[...] query_us[{t1}] query_route_us[...] query_rpc_us[...] query_retry_us[...] select_us[...] local_endpoints_us[...] select_replica_us[...] read_us[...] offload_rpc_us[...] transfer_data_us[...] release_buffer_us[...] read_overhead_us[...] total_us[...] type[...] mode[...] status[...]` | 分阶段耗时汇总（含 query RPC 下钻） |
+| `breakdown[get_into]` | INFO | `breakdown[get_into] ... query_us[0] query_route_us[...] query_rpc_us[...] query_retry_us[...] select_us[0] read_us[0] total_us[{total}] type[unknown] mode[unknown] status[{error}]` | metadata 查询/选副本失败时的汇总 |
 
-**`get_into_breakdown` 字段说明：**
+**`breakdown[get_into]` 字段说明：**
 
 | 字段 | 含义 |
 |------|------|
-| `query_us` | Master 查询耗时（微秒） |
-| `select_us` | 副本选择耗时 |
+| `query_us` | Master 查询耗时（微秒；session 缓存命中时为 0） |
+| `query_route_us` / `query_rpc_us` / `query_retry_us` | 查询的 L2 下钻（与 `breakdown[get_buffer]` 同义；在 query 返回点快照） |
+| `select_us` | 副本选择耗时（= local_endpoints_us + select_replica_us） |
 | `read_us` | 数据读取耗时（RDMA/文件IO/SSD RPC/scatter） |
 | `total_us` | 总耗时 |
 | `type` | 副本类型：`memory_local` / `memory_remote` / `local_disk_local` / `local_disk_remote` / `disk` / `unknown` |
@@ -274,7 +277,7 @@ real_client::batch_get_into
   ├ [MEMORY] client_service::BatchGet
   ├ [DISK] client_service::BatchGet + scatter
   ├ [LOCAL_DISK] ssd_read_detail
-  ├ batch_get_into_breakdown
+  ├ breakdown[batch_get_into]
   └ [慢操作] batch_get_into_slow
 ```
 
@@ -283,13 +286,14 @@ real_client::batch_get_into
 | 关键字 | 级别 | 格式 | 说明 |
 |--------|------|------|------|
 | `batch_get_into_query_result` | INFO | `batch_get_into_query_result num_keys[{n}] num_found[{f}]` | 批量查询结果，f 为找到的 key 数 |
-| `batch_get_into_breakdown` | INFO | `batch_get_into_breakdown num_keys[{n}] query_us[{t1}] prep_us[{t2}] read_us[{t3}] total_us[{total}] mem_ops[{m}] disk_ops[{d}] ssd_offload_ops[{s}] success[{ok}]` | 分阶段耗时汇总 |
+| `breakdown[batch_get_into]` | INFO | `breakdown[batch_get_into] num_keys[{n}] start_time[...] query_us[{t1}] query_route_us[...] query_rpc_us[...] query_retry_us[...] prep_us[{t2}] read_us[{t3}] total_us[{total}] direct_ops[...] mem_ops[{m}] nof_ops[...] disk_ops[{d}] ssd_offload_ops[{s}] success[{ok}] replicas[...]` | 分阶段耗时汇总（含 query RPC 下钻） |
 
-**`batch_get_into_breakdown` 字段说明：**
+**`breakdown[batch_get_into]` 字段说明：**
 
 | 字段 | 含义 |
 |------|------|
 | `query_us` | 批量 Master 查询耗时 |
+| `query_route_us` / `query_rpc_us` / `query_retry_us` | 批量查询的 L2 下钻（路由分组 / 批量 RPC / 重试，按 submaster 累加） |
 | `prep_us` | 准备阶段耗时（逐 key 副本选择、容量校验、分类、slice 准备） |
 | `read_us` | 数据读取耗时（MEMORY BatchGet + DISK BatchGet/scatter + SSD RPC） |
 | `total_us` | 总耗时 |
@@ -426,32 +430,32 @@ PerfPoint 定义在 `mooncake-integration/store/mooncake_perf_points.def`。
 
 结论：**单 key 的 `get_into` 与 `get_buffer` 基本一致，批量的 `batch_get_into` 与 `batch_get_buffer` 还不完全一致。**
 
-单 key 路径中，`get_into_breakdown.type` 已经和 `get_breakdown.type` 一样细分为 `memory_local` / `memory_remote` / `local_disk_local` / `local_disk_remote` / `disk`。如果只看到 `memory` / `local_disk` / `disk` 三类，那是旧文档口径，不是当前源码口径。
+单 key 路径中，`breakdown[get_into].type` 已经和 `breakdown[get_buffer].type` 一样细分为 `memory_local` / `memory_remote` / `local_disk_local` / `local_disk_remote` / `disk`。如果只看到 `memory` / `local_disk` / `disk` 三类，那是旧文档口径，不是当前源码口径。
 
 | 接口 | 入口日志 | 入口 PerfPoint | 汇总日志 | 子步骤对齐情况 |
 |------|----------|----------------|----------|----------------|
-| `get_buffer` | `get_buffer_start` | `GET_BUFFER_INTERNAL_FULL` | `get_breakdown` | `type` 细分 local/remote；有 `alloc_us` |
-| `get_into` | `get_into_start` | `GET_INTO_INTERNAL` | `get_into_breakdown` | `type` 细分 local/remote；没有独立 `alloc_us`，DISK/范围读临时 buffer 分配计入 `read_us` |
-| `batch_get_buffer` | `batch_get_buffer_start` | `GET_BATCH_BUFFER_INTERNAL_FULL` | `batch_get_breakdown` | `batch_get_ops` 合并 MEMORY + DISK，`ssd_offload_ops` 表示 LOCAL_DISK |
-| `batch_get_into` | `batch_get_into_start` | `GET_BATCH_INTO_INTERNAL` | `batch_get_into_breakdown` | `mem_ops` / `disk_ops` / `ssd_offload_ops` 拆开统计，比 `batch_get_buffer` 更细 |
+| `get_buffer` | `get_buffer_start` | `GET_BUFFER_INTERNAL_FULL` | `breakdown[get_buffer]` | 统一树；`query_*` 三段下钻；`select_us` 拆 local_endpoints/select_replica；有 `buf_alloc_us`/`read_us` |
+| `get_into` | `get_into_start` | `GET_INTO_INTERNAL` | `breakdown[get_into]` | `query_us` + `query_route_us/query_rpc_us/query_retry_us` 下钻；没有独立 `buf_alloc_us`，DISK/范围读临时 buffer 分配计入 `read_us` |
+| `batch_get_buffer` | `batch_get_buffer_start` | `GET_BATCH_BUFFER_INTERNAL_FULL` | `breakdown[batch_get]` | `query_us` + 三段下钻；`batch_get_ops` 合并 MEMORY + DISK，`ssd_offload_ops` 表示 LOCAL_DISK |
+| `batch_get_into` | `batch_get_into_start` | `GET_BATCH_INTO_INTERNAL` | `breakdown[batch_get_into]` | `query_us` + 三段下钻；`mem_ops` / `disk_ops` / `ssd_offload_ops` 拆开统计 |
 
 差异点：
 
 - `get_into` 的 replica type 现在与 `get_buffer` 一致，都是 local/remote 细分；文档已同步修正。
-- `get_into_breakdown` 没有 `alloc_us` 字段，因为它通常直接写入调用方 buffer；只有 DISK 或 range 读需要临时 CPU buffer，这部分耗时归入 `read_us`。
-- `batch_get_into_breakdown` 比 `batch_get_breakdown` 多拆了 `mem_ops` 和 `disk_ops`；而 `batch_get_breakdown` 用 `batch_get_ops` 合并 MEMORY + DISK。所以这两者目前不是完全一致口径。
+- `breakdown[get_into]` 没有 `buf_alloc_us` 字段，因为它通常直接写入调用方 buffer；只有 DISK 或 range 读需要临时 CPU buffer，这部分耗时归入 `read_us`。
+- `breakdown[batch_get_into]` 比 `breakdown[batch_get]` 多拆了 `mem_ops` 和 `disk_ops`；而 `breakdown[batch_get]` 用 `batch_get_ops` 合并 MEMORY + DISK。所以这两者目前不是完全一致口径。
 
 ### GET 侧
 
 | PerfPoint 名称 | 定义位置 | 标签 | 对应日志关键字 |
 |----------------|---------|------|---------------|
 | `GET_STORE_PY_GET` | store_py.cpp::get | Get | —（已移除） |
-| `GET_BUFFER_INTERNAL` | store_py.cpp::get | GetBuffer | `get_breakdown` |
-| `GET_BUFFER_INTERNAL_FULL` | real_client.cpp::get_buffer | GetBufferInternal | `get_breakdown` |
-| `GET_INTERNAL_QUERY` | real_client.cpp::get_buffer_internal | Query | `query_success` |
-| `GET_INTERNAL_SELECT_REPLICA` | real_client.cpp::get_buffer_internal | SelectReplica | `replica_selected` |
-| `GET_INTERNAL_ALLOC_BUFFER` | real_client.cpp::get_buffer_internal | AllocBuffer | `get_breakdown` alloc_us |
-| `GET_INTERNAL_SSD_READ` | real_client.cpp::get_buffer_internal | SSDRead | `ssd_read_detail` |
+| `GET_BUFFER_INTERNAL` | store_py.cpp::get | GetBuffer | `breakdown[get_buffer]` |
+| `GET_BUFFER_INTERNAL_FULL` | real_client.cpp::get_buffer | GetBufferInternal | `breakdown[get_buffer]` |
+| `GET_INTERNAL_QUERY` | real_client.cpp::get_buffer_internal | Query | `breakdown[get_buffer]` query_total/route/rpc_us |
+| `GET_INTERNAL_SELECT_REPLICA` | real_client.cpp::get_buffer_internal | SelectReplica | `breakdown[get_buffer]` select_us |
+| `GET_INTERNAL_ALLOC_BUFFER` | real_client.cpp::get_buffer_internal | AllocBuffer | `breakdown[get_buffer]` buf_alloc_us |
+| `GET_INTERNAL_SSD_READ` | real_client.cpp::get_buffer_internal | SSDRead | `breakdown[get_buffer]`（type=local_disk_*） |
 | `GET_INTERNAL_MEM_READ` | real_client.cpp::get_buffer_internal | MemRead | `transfer_read_completed` |
 | `GET_INTERNAL_DISK_READ` | real_client.cpp::get_buffer_internal | DiskRead | `transfer_read_completed` |
 | `GET_SSD_OFFLOAD_RPC` | real_client.cpp::batch_get_into_offload_object_internal | OffloadRpc | `ssd_read_detail` |
@@ -470,26 +474,26 @@ PerfPoint 定义在 `mooncake-integration/store/mooncake_perf_points.def`。
 
 | PerfPoint 名称 | 定义位置 | 标签 | 对应日志关键字 |
 |----------------|---------|------|---------------|
-| `GET_INTO_INTERNAL` | real_client.cpp::get_into | GetIntoInternal | `get_into_breakdown` |
-| `GET_INTO_INTERNAL_QUERY` | real_client.cpp::get_into_internal | Query | `query_success` |
-| `GET_INTO_INTERNAL_SELECT_REPLICA` | real_client.cpp::get_into_internal | SelectReplica | `replica_selected` |
-| `GET_INTO_INTERNAL_ALLOC_BUFFER` | real_client.cpp::get_into_internal | AllocBuffer | `get_into_breakdown` read_us |
-| `GET_INTO_INTERNAL_SSD_READ` | real_client.cpp::get_into_internal | SSDRead | `ssd_read_detail` / `SSD read failed` |
-| `GET_INTO_INTERNAL_MEM_READ` | real_client.cpp::get_into_internal | MemRead | `transfer_read_completed` / `get_into_breakdown` |
-| `GET_INTO_INTERNAL_DISK_READ` | real_client.cpp::get_into_internal | DiskRead | `transfer_read_completed` / `get_into_breakdown` |
+| `GET_INTO_INTERNAL` | real_client.cpp::get_into | GetIntoInternal | `breakdown[get_into]` |
+| `GET_INTO_INTERNAL_QUERY` | real_client.cpp::get_into_internal | Query | `breakdown[get_into]` query_us + 三段下钻 |
+| `GET_INTO_INTERNAL_SELECT_REPLICA` | real_client.cpp::get_into_internal | SelectReplica | `breakdown[get_into]` select_us |
+| `GET_INTO_INTERNAL_ALLOC_BUFFER` | real_client.cpp::get_into_internal | AllocBuffer | `breakdown[get_into]` read_us（临时 buffer） |
+| `GET_INTO_INTERNAL_SSD_READ` | real_client.cpp::get_into_internal | SSDRead | `breakdown[get_into]` offload_rpc_us / SSD read failed |
+| `GET_INTO_INTERNAL_MEM_READ` | real_client.cpp::get_into_internal | MemRead | `breakdown[get_into]` read_us |
+| `GET_INTO_INTERNAL_DISK_READ` | real_client.cpp::get_into_internal | DiskRead | `breakdown[get_into]` read_us |
 
 ### GET BATCH 侧
 
 | PerfPoint 名称 | 定义位置 | 标签 | 对应日志关键字 |
 |----------------|---------|------|---------------|
 | `GET_STORE_PY_GET_BATCH` | store_py.cpp::get_batch | GetBatch | `get_batch start` / `get_batch complete` |
-| `GET_BATCH_BUFFER_INTERNAL` | store_py.cpp::get_batch | BatchGetBuffer | `batch_get_breakdown` |
-| `GET_BATCH_BUFFER_INTERNAL_FULL` | real_client.cpp::batch_get_buffer | BatchGetBufferInternal | `batch_get_breakdown` |
-| `GET_BATCH_INTERNAL_QUERY` | real_client.cpp::batch_get_buffer_internal | BatchQuery | `batch_query_result` |
+| `GET_BATCH_BUFFER_INTERNAL` | store_py.cpp::get_batch | BatchGetBuffer | `breakdown[batch_get]` |
+| `GET_BATCH_BUFFER_INTERNAL_FULL` | real_client.cpp::batch_get_buffer | BatchGetBufferInternal | `breakdown[batch_get]` |
+| `GET_BATCH_INTERNAL_QUERY` | real_client.cpp::batch_get_buffer_internal | BatchQuery | `breakdown[batch_get]` query_us + 三段下钻 |
 | `GET_BATCH_INTERNAL_PREPARATION` | real_client.cpp::batch_get_buffer_internal | Preparation | —（仅定义，当前未在源码中使用） |
-| `GET_BATCH_INTERNAL_SELECT_REPLICA` | real_client.cpp::batch_get_buffer_internal | SelectReplica | `batch_get_breakdown` prep_us（逐 key 汇总） |
-| `GET_BATCH_INTERNAL_ALLOC_BUFFER` | real_client.cpp::batch_get_buffer_internal | AllocBuffer | `batch_get_breakdown` prep_us（逐 key 汇总） |
-| `GET_BATCH_INTERNAL_SSD_READ` | real_client.cpp::batch_get_buffer_internal | SSDRead | `ssd_read_detail` |
+| `GET_BATCH_INTERNAL_SELECT_REPLICA` | real_client.cpp::batch_get_buffer_internal | SelectReplica | `breakdown[batch_get]` prep_us（逐 key 汇总） |
+| `GET_BATCH_INTERNAL_ALLOC_BUFFER` | real_client.cpp::batch_get_buffer_internal | AllocBuffer | `breakdown[batch_get]` prep_us（逐 key 汇总） |
+| `GET_BATCH_INTERNAL_SSD_READ` | real_client.cpp::batch_get_buffer_internal | SSDRead | `breakdown[batch_get]` ssd_offload_ops |
 | `GET_BATCH_INTERNAL_MEMDISH_READ` | real_client.cpp::batch_get_buffer_internal | MemDiskRead | `batch_get_transfer_complete` |
 | `GET_BATCH_FULL` | client_service.cpp::BatchGet | TransferBatchGet | `batch_get_transfer_complete` |
 | `GET_BATCH_FIND_REPLICA` | client_service.cpp::BatchGet | FindReplica | — |
@@ -503,10 +507,10 @@ PerfPoint 定义在 `mooncake-integration/store/mooncake_perf_points.def`。
 
 | PerfPoint 名称 | 定义位置 | 标签 | 对应日志关键字 |
 |----------------|---------|------|---------------|
-| `GET_BATCH_INTO_INTERNAL` | real_client.cpp::batch_get_into | BatchGetIntoInternal | `batch_get_into_breakdown` |
-| `GET_BATCH_INTO_INTERNAL_QUERY` | real_client.cpp::batch_get_into_internal | BatchQuery | `batch_get_into_query_result` |
-| `GET_BATCH_INTO_INTERNAL_SELECT_REPLICA` | real_client.cpp::batch_get_into_internal | SelectReplica | `batch_get_into_breakdown` prep_us（逐 key 汇总） |
-| `GET_BATCH_INTO_INTERNAL_ALLOC_BUFFER` | real_client.cpp::batch_get_into_internal | AllocBuffer | `batch_get_into_breakdown` read_us（仅 DISK 临时 buffer） |
+| `GET_BATCH_INTO_INTERNAL` | real_client.cpp::batch_get_into | BatchGetIntoInternal | `breakdown[batch_get_into]` |
+| `GET_BATCH_INTO_INTERNAL_QUERY` | real_client.cpp::batch_get_into_internal | BatchQuery | `breakdown[batch_get_into]` query_us + 三段下钻 |
+| `GET_BATCH_INTO_INTERNAL_SELECT_REPLICA` | real_client.cpp::batch_get_into_internal | SelectReplica | `breakdown[batch_get_into]` prep_us（逐 key 汇总） |
+| `GET_BATCH_INTO_INTERNAL_ALLOC_BUFFER` | real_client.cpp::batch_get_into_internal | AllocBuffer | `breakdown[batch_get_into]` read_us（仅 DISK 临时 buffer） |
 | `GET_BATCH_INTO_INTERNAL_MEM_READ` | real_client.cpp::batch_get_into_internal | MemRead | `batch_get_transfer_complete` / `batch_get_into_breakdown` |
 | `GET_BATCH_INTO_INTERNAL_DISK_READ` | real_client.cpp::batch_get_into_internal | DiskRead | `DISK BatchGet failed` / `DISK scatter failed` |
 | `GET_BATCH_INTO_INTERNAL_SSD_READ` | real_client.cpp::batch_get_into_internal | SSDRead | `ssd_read_detail` / `Batch get store object failed` |
@@ -825,7 +829,7 @@ TransferSubmitter::submitFileReadOperation
 **日志格式：**
 
 ```
-I0527 14:30:00.123456 12345 real_client.cpp:2682] trace_id[123456789abcdef0] get_breakdown key[k1] ...
+I0527 14:30:00.123456 12345 real_client.cpp:2682] trace_id[123456789abcdef0] breakdown[get_buffer] key[k1] status[ok] ...
 I0527 14:30:00.123789 12345 real_client.cpp:3600] trace_id[none] Cleaning up ...
 ```
 
@@ -1283,10 +1287,12 @@ trace_id[xxx] {op}_slow num_keys[{n}] size[{size}] elapsed_us[{us}] rc[{rc}]
 `breakdown[get_buffer]`：
 
 ```
-query_total_us = query_route_us + query_rpc_us
-total_us ≈ query_total_us + select_us + buf_alloc_us + memread_total_us
+query_total_us ≈ query_route_us + query_rpc_us + query_retry_us + glue
+total_us ≈ query_total_us + select_us + buf_alloc_us + read_us
+select_us = local_endpoints_us + select_replica_us
+read_us ≈ read_a_us + read_transfer_window_us + read_b_us
 memread_total_us = memread_submit_us + memread_queue_us
-                 + memread_urma_us + memread_teardown_us
+                 + memread_urma_us + memread_teardown_us   (engine[classic])
 ```
 
 `breakdown[put|put_from|upsert|upsert_from]`（put 族共享一套稳定字段，
@@ -1313,24 +1319,27 @@ memwrite_total_us = memwrite_submit_us + memwrite_queue_us
 
 | 字段 | 含义 |
 |------|------|
-| `query_total_us` | 元数据查询总时长（= route + rpc） |
-| `query_route_us` | 端点解析 / submaster 选择 / 连接建立 |
-| `query_rpc_us` | 首次 RPC 网络往返 |
+| `query_total_us` | 元数据查询总时长（Client::Query 窗口，含重路由/重试） |
+| `query_route_us` | 端点解析 / submaster 选择 / 连接建立（多次查询累加） |
+| `query_rpc_us` | 首次 RPC 网络往返（多次查询累加，含连接池取用/等待/解析） |
+| `query_retry_us` | 重试窗口：路由重载 + 重切 + 重试 RPC + 有界退避（稳态 0） |
+| `query_retry_count` | 重试次数（稳态 0） |
 | `select_us` | 本地端点匹配与副本选择 |
+| `local_endpoints_us` / `select_replica_us` | `select_us` 的 L2 拆分 |
 | `buf_alloc_us` | 客户端 buffer 分配 |
-| `memread_total_us` | 传输总时长（提交+排队+URMA+收尾） |
-| `memread_submit_us` | 组 slice + TE 提交调用 |
-| `memread_queue_us` | 提交 → 首 slice post |
-| `memread_urma_us` | 纯 URMA 时延（post → done，取 max） |
-| `memread_teardown_us` | 末 slice done → future ready |
-| `memread_urma_min_us` / `_avg_us` | 纯 URMA 时延最小/平均 |
+| `read_us` | 读取阶段总时长（两种引擎通用的 L1） |
+| `read_a_us` / `read_b_us` / `read_transfer_window_us` | A/B 分段：分配完成 → 提交、完成 → 返回、提交 → 完成 |
+| `read_ab_valid` / `read_transfer_count` | A/B 分段是否有效 / 观察到的传输次数 |
+| `memread_total_us` 等 `memread_*` | 经典引擎的传输段分解（见下） |
+| `admit_us` / `queue_prep_us` / `wire_span_us` / `propagate_us` | TENT 引擎四相位 |
 | `slice_count` | slice 数量 |
 | `total_us` | 请求总耗时 |
 
 put 族额外字段：`prep_*`（real 层准备）、`checksum_us`、`prepare_us`、
-`query_us`（upsert 查询已有对象）、`put_start_us`、`put_end_us`、
-`finalize_us`、`cache_invalidate_us`、`revoke_us`、`replicas`、
-`memwrite_*`（与 `memread_*` 同构、方向为写）。
+`query_us`（upsert 查询已有对象，即 UpsertStart RPC）、`query_route_us` /
+`query_rpc_us` / `query_retry_us`（与读侧同义的 query RPC 下钻）、
+`put_start_us`、`put_end_us`、`finalize_us`、`cache_invalidate_us`、
+`revoke_us`、`replicas`、`memwrite_*`（与 `memread_*` 同构、方向为写）。
 
 `breakdown[<op>.slice]`：
 
@@ -1390,15 +1399,18 @@ remove 族为薄行：`breakdown[remove]`、`breakdown[batchRemove]`，仅含
 - 旧的 `transfer_member_latency` 已删除，逐 slice 信息由
   `breakdown[<op>.slice]` 提供。
 
-### 14.7 与 yuanhao 打点体系合并后的说明
+### 14.6.1 合并说明（读侧已统一）
 
-读侧（get_buffer）请求日志采用对方旧式 `get_breakdown` 行（含 A/B 分段
-`read_a_us/read_b_us/read_transfer_window_us/read_ab_valid/read_transfer_count`），
-以及路径级 `transfer_path_trace`（scope=client_get / client_transfer_data /
-get_buffer_read）、任务级 `ub_task_trace`、`ub_poller_stats`——字段语义见
-仓库内 `TRANSFER_PATH_TRACING.md`。写侧（put/put_from/upsert/upsert_from）
-保留本节的 `breakdown[op]` 统一树。`get_breakdown`→`breakdown[get_buffer]`
-的改名映射（§14.5）暂缓，读侧后续再统一。
+`2026-11-25` 的合并曾把读侧 `get_buffer` 退回旧式 `get_breakdown` 行；现已
+恢复为统一的 `breakdown[get_buffer]`（§14.8-B），与写侧共用同一套
+`RequestTimingStash` 汇聚与门控规则。A/B 分段
+（`read_a_us/read_b_us/read_transfer_window_us/read_ab_valid/read_transfer_count`）
+作为 L2 字段保留；路径级 `transfer_path_trace`（scope=client_get /
+client_transfer_data / get_buffer_read）、任务级 `ub_task_trace`、
+`ub_poller_stats` 的字段语义见仓库根 `TRANSFER_PATH_TRACING.md`。
+`batch_get` / `get_into` / `batch_get_into` 同为 `breakdown[op]`，只是 L1
+字段名不同（`query_us`/`prep_us`/`read_us`），并同样带
+`query_route_us/query_rpc_us/query_retry_us` 下钻。
 
 ### 14.7 TENT 引擎（UB rail）打点差异
 
@@ -1531,26 +1543,32 @@ total_us
 - 语义对照（§14.2）：`admit=dispatch−start`、`queue_prep=first_post−dispatch`、
   `wire_span=terminal−first_post`、`propagate=ready−terminal`
 
-#### B. 读侧每请求一行 `get_breakdown`（合并后为对方旧式行，含 A/B 分段）
+#### B. 读侧每请求一行 `breakdown[get_buffer]`（统一树 + A/B 分段）
 
 ```
-trace_id[18446744073] get_breakdown key[bench/obj_000123] start_time[2026-11-25 10:23:41.882310] query_us[50] select_us[18] local_endpoints_us[12] select_replica_us[6] alloc_us[5] read_us[196] total_us[269] read_a_us[58] read_b_us[12] read_transfer_window_us[126] read_ab_valid[1] read_transfer_count[1] type[memory_remote] replica_count[2] selected_type[memory_remote] local_endpoint[10.20.1.7:50051] remote_endpoint[10.20.1.9:50051] status[ok]
+trace_id[18446744073] breakdown[get_buffer] key[bench/obj_000123] status[ok] size[1048576] type[memory_remote] replica_count[2] remote_endpoint[10.20.1.9:50051] local_endpoint[10.20.1.7:50051] start_time[2026-11-25 10:23:41.882310] query_total_us[57] query_route_us[5] query_rpc_us[50] query_retry_us[0] query_retry_count[0] select_us[18] local_endpoints_us[12] select_replica_us[6] buf_alloc_us[5] engine[classic] memread_total_us[196] read_submit_us[8] read_queue_us[14] read_urma_us[160] read_teardown_us[11] slice_count[2] read_urma_min_us[148] read_urma_avg_us[150] read_us[196] read_a_us[58] read_b_us[12] read_transfer_window_us[126] read_ab_valid[1] read_transfer_count[1] memcpy_us[0] total_us[269]
 ```
 
 **树结构（读侧）**：
 
 ```
 total_us
-├─ query_us
-├─ select_us                = local_endpoints_us + select_replica_us
-├─ alloc_us
-└─ read_us                  ≈ read_a_us + read_transfer_window_us + read_b_us
+├─ query_total_us            ≈ query_route_us + query_rpc_us + query_retry_us + glue
+├─ select_us                 = local_endpoints_us + select_replica_us
+├─ buf_alloc_us
+└─ read_us                   ≈ read_a_us + read_transfer_window_us + read_b_us
+                             （classic: read_us == memread_total_us；TENT: 四相位加和）
 ```
+- `query_route_us` = `SwitchToSubmaster`；`query_rpc_us` = 首次 RPC 全程（含
+  ylt 连接池取用/提交/等待/解析）；`query_retry_us` = 路由重载 + 重切 +
+  重试 RPC + 有界退避（稳态 0）。多层查询（重路由、批量分片）为**累加**值
 - `read_a_us` = 分配完成 → 传输提交开始；`read_transfer_window_us` =
   传输提交 → future 观察到完成；`read_b_us` = 完成 → 函数返回；
-  `read_ab_valid[1]` 表示 A/B 采样有效（请求未命中采样时 A/B 为 -1/0）
-- `type`/`selected_type` 取值：memory_local/memory_remote/local_disk_* /disk；
+  `read_ab_valid[1]` 表示 A/B 采样有效（请求未命中采样时 A/B 为 -1）
+- `type` 取值：memory_local/memory_remote/local_disk_* /disk/dfs；
   `remote_endpoint[-]` 表示无远端
+- 成功 `status[ok]`，失败为错误名（`OBJECT_NOT_FOUND` /
+  `EMPTY_REPLICA_LIST` / `NO_USABLE_REPLICA` / `NO_USABLE_REPLICA` 等）
 
 #### C. 伴随行（非每请求必出，按门控与阈值）
 
@@ -1569,6 +1587,58 @@ total_us
 | `breakdown[op]` 主行 | `MC_HIFREQ_LOG_SAMPLE_RATE` 采样命中 **或 请求失败**（`status != ok`） |
 | `breakdown[op.slice_stats]` | 与主行同门控；`tent_timing` 为空（如 TCP rail）时不发 |
 | `breakdown[op.slice]` 明细 | 采样/失败/慢块（`wire_us > MC_UB_SLOW_SLICE_US`），≤8 行 |
-| `get_breakdown` | `breakdown_log`（store 采样）命中 |
+| `breakdown[get_buffer]` | 同 `breakdown[op]` 主行：采样命中 **或 失败必发**（query 子段无条件采集，未采样失败行同样完整） |
 | `transfer_path_trace`/`ub_task_trace` | `MC_TRANSFER_TRACE_MIN_BYTES>0` 且采样命中 |
 | `ub_poller_stats` | `MC_HIFREQ_LOG_SAMPLE_RATE>0` 且 INFO 开启（1s 周期） |
+
+### 14.9 MP（Mooncake-Performance）解析器同步清单
+
+本节供 MP 归属方同步 `scripts/tracestats.py` / `report.py` / 打点树定义使用。
+本次变更后，读侧 `get_buffer` 与写侧一致，统一走 `breakdown[op]`。
+
+**1) 行匹配**
+
+- `get_buffer` 不再输出 `get_breakdown`；改为 `breakdown[get_buffer]`。
+  `tracestats.py` 的 `is_get = " get_breakdown " in line` 分支可保留（旧镜像
+  产物兼容），但新镜像走通用 `breakdown[` 分支。
+- 成功状态统一为 `status[ok]`；失败为错误名
+  （`OBJECT_NOT_FOUND` / `EMPTY_REPLICA_LIST` / `NO_USABLE_REPLICA` /
+  `ALLOC_FAILED` / 传输错误码）。`SUCCESS_STATUSES` 里的 `read_ok`
+  仅为旧产物兼容保留。
+
+**2) 字段映射（`get_buffer`）**
+
+| 旧字段（get_breakdown） | 新字段（breakdown[get_buffer]） |
+|---|---|
+| `query_us` | `query_total_us` |
+| `alloc_us` | `buf_alloc_us` |
+| `read_us` | `read_us`（保留同名） |
+| `select_us` / `local_endpoints_us` / `select_replica_us` | 不变 |
+| `type` / `replica_count` / `local_endpoint` / `remote_endpoint` | 不变 |
+| — | 新增 `query_route_us` / `query_rpc_us` / `query_retry_us` / `query_retry_count`（L2） |
+| — | 新增 `read_a_us` / `read_b_us` / `read_transfer_window_us` / `read_ab_valid` / `read_transfer_count`（L2，原样保留） |
+| — | 传输段 `engine[tent]` 四相位 / `engine[classic] memread_*`（与写侧同构） |
+
+建议在 `READ_TOP` 中按引擎取 `read_us`（两种引擎都有），并把
+`query_route_us/query_rpc_us/query_retry_us` 加入 `READ_SUB`。
+
+**3) 其余读接口（`get_into` / `batch_get` / `batch_get_into`）**
+
+L1 字段名不变（`query_us` / `prep_us` / `read_us`），只是在 `query_us` 后
+追加 `query_route_us` / `query_rpc_us` / `query_retry_us`（可安全忽略，也可
+登记为 L2）。
+
+**4) 加和关系（数据自检）**
+
+```
+query_total_us ≈ query_route_us + query_rpc_us + query_retry_us + glue
+total_us       ≈ query_total_us + select_us + buf_alloc_us + read_us
+```
+
+**5) 打点树（spdiag）**
+
+`get_buffer` 的 SpDiag 点已恢复：`Query`(GET_INTERNAL_QUERY)/
+`SelectReplica`(GET_INTERNAL_SELECT_REPLICA)/`AllocBuffer`(GET_INTERNAL_ALLOC_BUFFER)/
+`SSDRead`(GET_INTERNAL_SSD_READ)/`MemRead`(GET_INTERNAL_MEM_READ 等按 replica
+类型选 key)。`configs/_spdiag_trees/get_buffer.json` 的 `Query →
+QueryRpcTotal → {QueryRouteSwitch, QueryRpcCall}` 子树重新可挂载。

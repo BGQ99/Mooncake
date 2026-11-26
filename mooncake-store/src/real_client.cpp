@@ -38,6 +38,7 @@
 #include "request_timing.h"
 
 #include "real_client.h"
+#include "breakdown_format.h"
 #include "store_diagnostics.h"
 #include "gpu_direct_read.h"
 #ifdef USE_UB
@@ -135,9 +136,6 @@ void EmitUbSliceBreakdown(const char *op, const std::string &key,
                           const RequestTimingStash &stash,
                           const std::string &local_endpoint);
 
-std::string FormatTransferSegment(const RequestTimingStash &st, bool write_dir,
-                                  int64_t total_us);
-
 void EmitSliceDiagnostics(const char *op, const std::string &key,
                           const char *status, bool ok, bool sampled,
                           const RequestTimingStash &stash,
@@ -151,71 +149,6 @@ struct PutPhaseTiming {
     int64_t prep_memcpy_us = 0;
     int64_t prep_split_us = 0;
 };
-
-// Format the engine-specific transfer segment of a breakdown[op] line.
-// TENT prints its task-phase decomposition; the classic engine keeps the
-// existing read_*/memwrite_* fields (unchanged names for compatibility).
-std::string FormatTransferSegment(const RequestTimingStash &st, bool write_dir,
-                                  int64_t total_us) {
-    std::ostringstream os;
-    // The engine marker follows the process engine identity, not the presence
-    // of timing data: a TENT engine whose rail does not expose task timing
-    // (e.g. TCP) must still report engine[tent] rather than silently degrade
-    // to classic.
-    if (st.tent_engine || st.tent_timing.has_value()) {
-        int64_t admit = 0, queue_prep = 0, wire_span = 0, propagate = 0;
-        size_t slice_count = 0;
-        int64_t bytes = 0;
-        if (st.tent_timing.has_value()) {
-            const auto &tt = st.tent_timing.value();
-            auto delta_us = [](int64_t begin, int64_t end) -> int64_t {
-                return (begin > 0 && end >= begin) ? (end - begin) / 1000 : 0;
-            };
-            admit = delta_us(tt.start_ns, tt.dispatch_ns);
-            queue_prep = delta_us(tt.dispatch_ns, tt.first_post_ns);
-            wire_span = delta_us(tt.first_post_ns, tt.terminal_ns);
-            propagate = delta_us(tt.terminal_ns, tt.ready_ns);
-            slice_count = tt.slices.size();
-            bytes = tt.total_bytes;
-        }
-        os << "engine[tent] admit_us[" << admit << "] queue_prep_us["
-           << queue_prep << "] wire_span_us[" << wire_span
-           << "] propagate_us[" << propagate << "] slice_count[" << slice_count
-           << "] bytes[" << bytes << "]";
-        return os.str();
-    }
-    int64_t submit = 0, queue = 0, urma = 0, teardown = 0, umin = 0, uavg = 0,
-            slice_count = 0;
-    if (st.ub_timing.has_value()) {
-        const auto &ut = st.ub_timing.value();
-        submit = st.read_submit_us;
-        if (ut.submit_ts > 0 && ut.first_post_ts > 0)
-            queue = (ut.first_post_ts - ut.submit_ts) / 1000;
-        urma = ut.wire_max_ns / 1000;
-        umin = ut.wire_min_ns / 1000;
-        uavg = ut.slice_count
-                   ? (ut.wire_sum_ns / (int64_t)ut.slice_count) / 1000
-                   : 0;
-        if (ut.ready_ts > 0 && ut.last_done_ts > 0)
-            teardown = (ut.ready_ts - ut.last_done_ts) / 1000;
-        slice_count = (int64_t)ut.slice_count;
-    }
-    if (write_dir) {
-        os << "engine[classic] memwrite_total_us[" << total_us
-           << "] memwrite_submit_us[" << submit << "] memwrite_queue_us["
-           << queue << "] memwrite_urma_us[" << urma
-           << "] memwrite_teardown_us[" << teardown << "] slice_count["
-           << slice_count << "] memwrite_urma_min_us[" << umin
-           << "] memwrite_urma_avg_us[" << uavg << "]";
-    } else {
-        os << "engine[classic] memread_total_us[" << total_us
-           << "] read_submit_us[" << submit << "] read_queue_us[" << queue
-           << "] read_urma_us[" << urma << "] read_teardown_us[" << teardown
-           << "] slice_count[" << slice_count << "] read_urma_min_us[" << umin
-           << "] read_urma_avg_us[" << uavg << "]";
-    }
-    return os.str();
-}
 
 // Emit the single breakdown[op] line for the put/upsert family.  All ops
 // share one stable field schema so scripts can parse them uniformly; phases
@@ -242,7 +175,9 @@ void EmitPutFamilyBreakdown(const char *op, const std::string &key,
                  << "] prep_split_us[" << pt.prep_split_us
                  << "] checksum_us[" << st.checksum_us
                  << "] prepare_us[" << st.prepare_us
-                 << "] query_us[" << st.query_us
+                 << "] query_us[" << st.query_us << "] query_route_us["
+                 << st.query_route_us << "] query_rpc_us[" << st.query_rpc_us
+                 << "] query_retry_us[" << st.query_retry_us
                  << "] put_start_us[" << st.put_start_us << "] "
                  << FormatTransferSegment(st, true, transfer_total_us)
                  << " put_end_us[" << st.put_end_us
@@ -4840,35 +4775,94 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         return nullptr;
     }
 
-    // One dice roll per request (MC_HIFREQ_LOG_SAMPLE_RATE, default 1.0) gates
-    // both the breakdown timing capture and its emission below.
+    // Reset the per-request timing stash; inner layers (master_client,
+    // TransferData) fill their segments and the query RPC sub-segments are
+    // snapshotted right after client_->Query returns.
+    resetRequestTiming();
+
+    // Sampling gates successful emissions only; failures always emit.
     const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
         mooncake::logging::CurrentTraceId());
-    auto t0 = breakdown_log ? std::chrono::steady_clock::now()
-                            : std::chrono::steady_clock::time_point{};
-    auto t0_wall = breakdown_log ? std::chrono::system_clock::now()
-                                 : std::chrono::system_clock::time_point{};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0_wall = std::chrono::system_clock::now();
     auto t_query = t0, t_local_endpoints = t0, t_select = t0, t_alloc = t0;
+    QueryTimingSnapshot query_timing;
     std::string replica_type;
     std::string remote_endpoint = "-";
+    size_t replica_count = 0;
+
+    // Read A/B span capture (enabled by the transfer-trace gate). Declared
+    // before the emitter so early failure paths can report a -1/-1 "invalid".
+    std::optional<ScopedReadTransferTrace> ab_trace;
+
+    // Emit the single breakdown[get_buffer] line (tree format) plus per-slice
+    // detail lines.  `ok` selects the gating: successful requests are
+    // sample-gated, failures always emit.  The line is self-contained: the
+    // query RPC sub-segments were snapshotted at the query return point so the
+    // additive identities hold even on re-route/retry paths.
+    auto log_breakdown = [&](const char *status, bool ok, uint64_t size) {
+        if (!breakdown_log && ok) return;
+        const auto now = std::chrono::steady_clock::now();
+        auto span = [](auto begin, auto end) -> int64_t {
+            if (begin >= end) return 0;
+            return std::chrono::duration_cast<std::chrono::microseconds>(end -
+                                                                        begin)
+                .count();
+        };
+        GetBufferBreakdownTiming timing;
+        timing.query_total_us = span(t0, t_query);
+        timing.select_us = span(t_query, t_select);
+        timing.local_endpoints_us = span(t_query, t_local_endpoints);
+        timing.select_replica_us = span(t_local_endpoints, t_select);
+        timing.buf_alloc_us = span(t_select, t_alloc);
+        timing.read_us = (t_alloc > t0) ? span(t_alloc, now) : 0;
+        timing.total_us = span(t0, now);
+        if (ab_trace.has_value()) {
+            timing.read_a_us = static_cast<int64_t>(ab_trace->beforeUs(now));
+            timing.read_b_us = static_cast<int64_t>(ab_trace->afterUs(now));
+            timing.read_transfer_window_us =
+                static_cast<int64_t>(ab_trace->transferUs(now));
+            timing.read_ab_valid = ab_trace->valid(now);
+            timing.read_transfer_count =
+                static_cast<int64_t>(ab_trace->transfers());
+        }
+        MC_LOG(INFO) << FormatGetBufferBreakdown(
+            key, status, size, replica_type, replica_count, remote_endpoint,
+            client_->GetSegmentEndpoint(), FormatWallClock(t0_wall), timing,
+            query_timing, g_request_timing);
+        EmitSliceDiagnostics("get_buffer", key, status, ok, breakdown_log,
+                             g_request_timing, client_->GetSegmentEndpoint());
+    };
 
     // Query the object info
+    SpDiag::PerfPoint pt_query(PerfKey::GET_INTERNAL_QUERY,
+                               SpDiag::PerfLevel::MODULE);
+    pt_query.Start();
     auto query_result = client_->Query(key);
-    if (breakdown_log) t_query = std::chrono::steady_clock::now();
+    t_query = std::chrono::steady_clock::now();
+    pt_query.End(query_result ? 0 : -1);
+    // Snapshot the query RPC sub-segments at the query return point so later
+    // queries (SSD heal, direct-read probes) cannot distort this window.
+    query_timing = SnapshotQueryTiming(g_request_timing);
     if (!query_result) {
         if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
             query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
+            // Miss: always emit (see the gating note in log_breakdown).
+            log_breakdown(toString(query_result.error()).c_str(), false, 0);
             return nullptr;
         }
         LOG(ERROR) << "Query failed for key: " << key
                    << " with error: " << toString(query_result.error());
+        log_breakdown(toString(query_result.error()).c_str(), false, 0);
         return nullptr;
     }
 
     const std::vector<Replica::Descriptor> &replica_list =
         query_result.value().replicas;
+    replica_count = replica_list.size();
     if (replica_list.empty()) {
         LOG(ERROR) << "Empty replica list for key: " << key;
+        log_breakdown("EMPTY_REPLICA_LIST", false, 0);
         return nullptr;
     }
 
@@ -4876,14 +4870,17 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     // LOCAL_DISK, DFS, then DISK.
     // LOCAL_DISK data is on a remote node's SSD — must use offload RPC.
     // MEMORY / DISK / DFS are handled via client_->Get below.
+    SpDiag::PerfPoint pt_select(PerfKey::GET_INTERNAL_SELECT_REPLICA,
+                                SpDiag::PerfLevel::MODULE);
+    pt_select.Start();
     auto local_endpoints = client_->GetLocalEndpoints();
-    if (breakdown_log) {
-        t_local_endpoints = std::chrono::steady_clock::now();
-    }
+    t_local_endpoints = std::chrono::steady_clock::now();
     const auto *best_replica = SelectBestReplica(replica_list, local_endpoints);
-    if (breakdown_log) t_select = std::chrono::steady_clock::now();
+    t_select = std::chrono::steady_clock::now();
+    pt_select.End(best_replica ? 0 : -1);
     if (!best_replica) {
         LOG(ERROR) << "No usable replica for key: " << key;
+        log_breakdown("NO_USABLE_REPLICA", false, 0);
         return nullptr;
     }
     // Same demand-side kick as the batch path: a plain get headed for SSD is
@@ -4899,64 +4896,26 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     remote_endpoint = replica_info.remote_endpoint;
 
     if (total_length == 0) {
+        log_breakdown("EMPTY_OBJECT", false, 0);
         return nullptr;
     }
 
     // Allocate buffer
+    SpDiag::PerfPoint pt_alloc(PerfKey::GET_INTERNAL_ALLOC_BUFFER,
+                               SpDiag::PerfLevel::MODULE);
+    pt_alloc.Start();
     auto alloc_result = client_buffer_allocator->allocate(total_length);
-    if (breakdown_log) t_alloc = std::chrono::steady_clock::now();
+    t_alloc = std::chrono::steady_clock::now();
+    pt_alloc.End(alloc_result ? 0 : -1);
     if (!alloc_result) {
         LOG(ERROR) << "Failed to allocate buffer for get_buffer, key: " << key;
+        log_breakdown("ALLOC_FAILED", false, 0);
         return nullptr;
     }
 
-    ScopedReadTransferTrace ab_trace(total_length, t_alloc);
+    ab_trace.emplace(total_length, t_alloc);
     auto buffer_handle =
         std::make_shared<BufferHandle>(std::move(*alloc_result));
-
-    auto log_breakdown = [&](const char *status) {
-        if (!breakdown_log) return;
-        auto now = std::chrono::steady_clock::now();
-        auto query_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(t_query - t0)
-                .count();
-        auto select_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            t_select - t_query)
-                            .count();
-        auto local_endpoints_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                t_local_endpoints - t_query)
-                .count();
-        auto select_replica_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                t_select - t_local_endpoints)
-                .count();
-        auto alloc_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            t_alloc - t_select)
-                            .count();
-        auto read_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(now - t_alloc)
-                .count();
-        auto total_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(now - t0)
-                .count();
-        MC_LOG(INFO) << "get_breakdown key[" << key << "] start_time["
-                     << FormatWallClock(t0_wall) << "] query_us[" << query_us
-                     << "] select_us[" << select_us << "] local_endpoints_us["
-                     << local_endpoints_us << "] select_replica_us["
-                     << select_replica_us << "] alloc_us[" << alloc_us
-                     << "] read_us[" << read_us << "] total_us[" << total_us
-                     << "] read_a_us[" << ab_trace.beforeUs(now)
-                     << "] read_b_us[" << ab_trace.afterUs(now)
-                     << "] read_transfer_window_us[" << ab_trace.transferUs(now)
-                     << "] read_ab_valid[" << ab_trace.valid(now)
-                     << "] read_transfer_count[" << ab_trace.transfers()
-                     << "] type[" << replica_type << "] replica_count["
-                     << replica_list.size() << "] selected_type["
-                     << replica_type << "] local_endpoint["
-                     << client_->GetSegmentEndpoint() << "] remote_endpoint["
-                     << remote_endpoint << "] status[" << status << "]";
-    };
 
     if (best_replica->is_local_disk_replica()) {
         // LOCAL_DISK: data is on remote node's SSD. Use offload RPC.
@@ -4965,12 +4924,17 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         std::unordered_map<std::string, std::vector<Slice>> objects;
         objects.emplace(
             key, std::vector<Slice>{{buffer_handle->ptr(), total_length}});
+        SpDiag::PerfPoint pt_ssd(PerfKey::GET_INTERNAL_SSD_READ,
+                                 SpDiag::PerfLevel::MODULE);
+        pt_ssd.Start();
         auto read_result =
             batch_get_into_offload_object_internal(endpoint, objects);
+        pt_ssd.End(read_result ? 0 : -1);
         if (!read_result) {
             LOG(ERROR) << "SSD read failed for key '" << key
                        << "': " << toString(read_result.error());
-            log_breakdown("ssd_fail");
+            log_breakdown(toString(read_result.error()).c_str(), false,
+                          total_length);
             // Same heal as the batch path: the owner proves the backing file
             // gone (evict + re-query) or present (retry the same replica
             // once). kUnknown surfaces the plain miss.
@@ -4992,9 +4956,11 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         if (!checksum_result) {
             LOG(ERROR) << "SSD checksum verification failed for key '" << key
                        << "': " << toString(checksum_result.error());
+            log_breakdown(toString(checksum_result.error()).c_str(), false,
+                          total_length);
             return nullptr;
         }
-        log_breakdown("ssd_ok");
+        log_breakdown("ok", true, total_length);
         return buffer_handle;
     }
 
@@ -5016,17 +4982,21 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     allocateSlices(slices, replica, buffer_handle->ptr());
     auto filtered_qr = FilterQueryResult(query_result.value(), replica);
     path_trace.mark("slices_and_replica");
+    const PerfKey read_key = SelectGetBufferReadPerfKey(replica);
+    SpDiag::PerfPoint pt_read(read_key, SpDiag::PerfLevel::MODULE);
+    pt_read.Start();
     auto get_result = client_->Get(key, filtered_qr, slices);
+    pt_read.End(get_result ? 0 : -1);
     path_trace.mark("client_get");
     if (!get_result) {
         LOG(ERROR) << "Get failed for key: " << key
                    << " with error: " << toString(get_result.error());
-        log_breakdown("read_fail");
+        log_breakdown(toString(get_result.error()).c_str(), false, total_length);
         return nullptr;
     }
 
-    log_breakdown("read_ok");
-    path_trace.mark("get_breakdown_log");
+    log_breakdown("ok", true, total_length);
+    path_trace.mark("breakdown_emit");
     return buffer_handle;
 }
 
@@ -5287,6 +5257,7 @@ RealClient::batch_get_buffer_internal(
 
     // One dice roll per request (MC_HIFREQ_LOG_SAMPLE_RATE, default 1.0)
     // gates both the breakdown timing capture and its emission below.
+    resetRequestTiming();
     const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
         mooncake::logging::CurrentTraceId());
     auto t0 = breakdown_log ? std::chrono::steady_clock::now()
@@ -5300,6 +5271,7 @@ RealClient::batch_get_buffer_internal(
 
     // 1. Query metadata for all keys
     auto query_results = client_->BatchQuery(keys);
+    const auto query_timing = SnapshotQueryTiming(g_request_timing);
     if (breakdown_log) t_query = std::chrono::steady_clock::now();
 
     // 2. Prepare for batch get: filter valid keys and prepare buffers
@@ -5673,7 +5645,10 @@ RealClient::batch_get_buffer_internal(
                 .count();
         MC_LOG(INFO) << "breakdown[batch_get] num_keys[" << keys.size()
                      << "] start_time[" << FormatWallClock(t0_wall)
-                     << "] query_us[" << query_us << "] prep_us[" << prep_us
+                     << "] query_us[" << query_us << "] query_route_us["
+                     << query_timing.route_us << "] query_rpc_us["
+                     << query_timing.rpc_us << "] query_retry_us["
+                     << query_timing.retry_us << "] prep_us[" << prep_us
                      << "] read_us[" << read_us << "] total_us[" << total_us
                      << "] batch_get_ops[" << valid_ops.size()
                      << "] ssd_offload_ops[" << disk_ops.size() << "] success["
@@ -6285,6 +6260,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
     const std::string &key, void *buffer, size_t dst_offset, size_t src_offset,
     size_t size, bool size_is_buffer_capacity, bool verify_checksum) {
+    resetRequestTiming();
     // One dice roll per request (MC_HIFREQ_LOG_SAMPLE_RATE, default 1.0) gates
     // both the breakdown timing capture and its emission below.
     const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
@@ -6294,6 +6270,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
     auto t0_wall = breakdown_log ? std::chrono::system_clock::now()
                                  : std::chrono::system_clock::time_point{};
     auto metadata_result = resolve_ranged_read_metadata(key);
+    const auto query_timing = SnapshotQueryTiming(g_request_timing);
     if (!metadata_result) {
         if ((metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
              metadata_result.error() == ErrorCode::REPLICA_IS_NOT_READY) &&
@@ -6306,8 +6283,12 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
                 std::chrono::duration_cast<std::chrono::microseconds>(now - t0)
                     .count();
             MC_LOG(INFO) << "breakdown[get_into] key[" << key << "] start_time["
-                         << FormatWallClock(t0_wall)
-                         << "] query_us[0] select_us[0] local_endpoints_us[0]"
+                         << FormatWallClock(t0_wall) << "] query_us[0]"
+                            " query_route_us["
+                         << query_timing.route_us << "] query_rpc_us["
+                         << query_timing.rpc_us << "] query_retry_us["
+                         << query_timing.retry_us
+                         << "] select_us[0] local_endpoints_us[0]"
                             " select_replica_us[0] read_us[0]"
                             " offload_rpc_us[0] transfer_data_us[0]"
                             " release_buffer_us[0] read_overhead_us[0] total_us["
@@ -6368,7 +6349,10 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
                 : 0;
         MC_LOG(INFO) << "breakdown[get_into] key[" << key << "] start_time["
                      << FormatWallClock(t0_wall) << "] query_us["
-                     << metadata.query_us << "] select_us["
+                     << metadata.query_us << "] query_route_us["
+                     << query_timing.route_us << "] query_rpc_us["
+                     << query_timing.rpc_us << "] query_retry_us["
+                     << query_timing.retry_us << "] select_us["
                      << metadata.select_us << "] local_endpoints_us["
                      << metadata.local_endpoints_us << "] select_replica_us["
                      << metadata.select_replica_us << "] read_us[" << read_us
@@ -8082,6 +8066,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     // One dice roll per request (MC_HIFREQ_LOG_SAMPLE_RATE, default 1.0)
     // gates both the breakdown timing capture and its emission in the
     // overload below.
+    resetRequestTiming();
     BatchGetIntoBreakdownContext breakdown_ctx;
     breakdown_ctx.sampled = mooncake::logging::ShouldSampleHiFreqLog(
         mooncake::logging::CurrentTraceId());
@@ -8091,6 +8076,10 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
 
     const auto query_results = client_->BatchQuery(keys);
+    const auto query_timing = SnapshotQueryTiming(g_request_timing);
+    breakdown_ctx.query_route_us = query_timing.route_us;
+    breakdown_ctx.query_rpc_us = query_timing.rpc_us;
+    breakdown_ctx.query_retry_us = query_timing.retry_us;
     if (breakdown_ctx.sampled) {
         breakdown_ctx.t_query = std::chrono::steady_clock::now();
     }
@@ -8329,7 +8318,10 @@ RealClient::batch_get_into_internal(
             MC_LOG(INFO) << "breakdown[batch_get_into] num_keys[" << num_keys
                          << "] start_time["
                          << FormatWallClock(breakdown_ctx->t0_wall)
-                         << "] query_us[" << query_us << "] prep_us["
+                         << "] query_us[" << query_us << "] query_route_us["
+                         << breakdown_ctx->query_route_us << "] query_rpc_us["
+                         << breakdown_ctx->query_rpc_us << "] query_retry_us["
+                         << breakdown_ctx->query_retry_us << "] prep_us["
                          << prep_us << "] read_us[0] total_us[" << total_us
                          << "] direct_ops[0] mem_ops[0] nof_ops[0]"
                             " disk_ops[0] ssd_offload_ops[0]"
@@ -8569,7 +8561,10 @@ RealClient::batch_get_into_internal(
         MC_LOG(INFO) << "breakdown[batch_get_into] num_keys[" << num_keys
                      << "] start_time["
                      << FormatWallClock(breakdown_ctx->t0_wall)
-                     << "] query_us[" << query_us << "] prep_us[" << prep_us
+                     << "] query_us[" << query_us << "] query_route_us["
+                     << breakdown_ctx->query_route_us << "] query_rpc_us["
+                     << breakdown_ctx->query_rpc_us << "] query_retry_us["
+                     << breakdown_ctx->query_retry_us << "] prep_us[" << prep_us
                      << "] read_us[" << read_us << "] total_us[" << total_us
                      << "] direct_ops[" << valid_operations.size()
                      << "] mem_ops["

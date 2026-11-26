@@ -31,13 +31,24 @@ namespace mooncake {
 //   3. The request exit point reads g_request_timing and emits.
 // All fields default to 0/nullopt; missing segments are simply absent.
 struct RequestTimingStash {
-    // Query sub-segments (written by MasterClient::GetReplicaList).
+    // Query sub-segments (written by MasterClient::GetReplicaList /
+    // UpsertStart / BatchGetReplicaList).  These are ACCUMULATED across every
+    // metadata query issued while serving one request: Client::Query may
+    // re-route and call GetReplicaList twice, and batch queries fan out per
+    // submaster.  Consumers snapshot them at the query return point, so
+    //     query_total_us ≈ query_route_us + query_rpc_us + query_retry_us + glue
+    // stays valid on re-route/retry paths.
+    //
     // query_route_us covers slot resolution + submaster selection +
     // connection establishment (the SwitchToSubmaster call).  In steady
     // state this is near zero; nonzero on first contact or migration.
     int64_t query_route_us = 0;
-    // First-attempt RPC wire time (from RoutedCallTiming.rpc_first_us).
+    // First-attempt RPC wire time (sum of RoutedCallTiming.rpc_first_us).
     int64_t query_rpc_us = 0;
+    // Internal retry windows: route reload + retry switch + retry RPC +
+    // bounded backoff, plus the outer Client::Query route refresh.
+    int64_t query_retry_us = 0;
+    int64_t query_retry_count = 0;
 
     // Transfer sub-segments (written by TransferData after future->get()).
     // Contains per-slice wire times, submit/post/done timestamps.
@@ -71,5 +82,31 @@ struct RequestTimingStash {
 inline thread_local RequestTimingStash g_request_timing;
 
 inline void resetRequestTiming() { g_request_timing.reset(); }
+
+// Immutable view of the query RPC sub-segments at a query return point.
+// Consumers snapshot instead of reading the stash at request exit so later
+// queries (heal/re-query, DFS direct-read probes) cannot distort the window.
+struct QueryTimingSnapshot {
+    int64_t route_us = 0;
+    int64_t rpc_us = 0;
+    int64_t retry_us = 0;
+    int64_t retry_count = 0;
+};
+
+inline QueryTimingSnapshot SnapshotQueryTiming(
+    const RequestTimingStash& stash) {
+    return QueryTimingSnapshot{stash.query_route_us, stash.query_rpc_us,
+                               stash.query_retry_us, stash.query_retry_count};
+}
+
+// Accumulate one metadata-query call (single or batch) into the stash.
+inline void AccumulateQueryTiming(RequestTimingStash& stash, int64_t route_us,
+                                  int64_t rpc_us, int64_t retry_us,
+                                  int64_t retry_count) {
+    stash.query_route_us += route_us;
+    stash.query_rpc_us += rpc_us;
+    stash.query_retry_us += retry_us;
+    stash.query_retry_count += retry_count;
+}
 
 }  // namespace mooncake

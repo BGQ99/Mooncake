@@ -1890,7 +1890,13 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             !etcd_connstring_.empty()) {
             LOG(WARNING) << "Query: SLOT_NOT_OWNED for key=" << object_key
                          << ", refreshing slot routing and retrying once";
+            const auto reroute_start = std::chrono::steady_clock::now();
             TryLoadRoutingOnce();
+            g_request_timing.query_retry_us +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - reroute_start)
+                    .count();
+            ++g_request_timing.query_retry_count;
             result = master_client_.GetReplicaList(object_key);
             if (result) {
                 LOG(INFO) << "Query: re-route retry succeeded for key="
@@ -1957,7 +1963,13 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                     PerfKey::CVM_BATCH_QUERY_ROUTE_REFRESH,
                     SpDiag::PerfLevel::MODULE);
                 pt_refresh.Start();
+                const auto reroute_start = std::chrono::steady_clock::now();
                 TryLoadRoutingOnce();
+                g_request_timing.query_retry_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - reroute_start)
+                        .count();
+                ++g_request_timing.query_retry_count;
                 pt_refresh.End(0);
                 response =
                     master_client_.BatchGetReplicaList(object_keys, tenant_id);
