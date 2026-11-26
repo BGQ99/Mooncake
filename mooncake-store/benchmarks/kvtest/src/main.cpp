@@ -13,6 +13,8 @@
 
 #include <glog/logging.h>
 
+#include "glog_compat.h"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -174,8 +176,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    google::InitGoogleLogging(argv[0]);
-    FLAGS_logtostderr = 1;
+    mooncake::InitGoogleLoggingOnce(argv[0]);
+    if (FLAGS_log_dir.empty()) {
+        FLAGS_logtostderr = 1;
+    }
     std::filesystem::create_directories(config.output_dir);
 
     auto client = RealClient::create();
