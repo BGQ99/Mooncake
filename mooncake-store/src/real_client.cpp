@@ -158,17 +158,30 @@ struct PutPhaseTiming {
 std::string FormatTransferSegment(const RequestTimingStash &st, bool write_dir,
                                   int64_t total_us) {
     std::ostringstream os;
-    if (st.tent_timing.has_value()) {
-        const auto &tt = st.tent_timing.value();
-        auto delta_us = [](int64_t begin, int64_t end) -> int64_t {
-            return (begin > 0 && end >= begin) ? (end - begin) / 1000 : 0;
-        };
-        os << "engine[tent] admit_us["
-           << delta_us(tt.start_ns, tt.dispatch_ns) << "] queue_prep_us["
-           << delta_us(tt.dispatch_ns, tt.first_post_ns) << "] wire_span_us["
-           << delta_us(tt.first_post_ns, tt.terminal_ns) << "] propagate_us["
-           << delta_us(tt.terminal_ns, tt.ready_ns) << "] slice_count["
-           << tt.slices.size() << "] bytes[" << tt.total_bytes << "]";
+    // The engine marker follows the process engine identity, not the presence
+    // of timing data: a TENT engine whose rail does not expose task timing
+    // (e.g. TCP) must still report engine[tent] rather than silently degrade
+    // to classic.
+    if (st.tent_engine || st.tent_timing.has_value()) {
+        int64_t admit = 0, queue_prep = 0, wire_span = 0, propagate = 0;
+        size_t slice_count = 0;
+        int64_t bytes = 0;
+        if (st.tent_timing.has_value()) {
+            const auto &tt = st.tent_timing.value();
+            auto delta_us = [](int64_t begin, int64_t end) -> int64_t {
+                return (begin > 0 && end >= begin) ? (end - begin) / 1000 : 0;
+            };
+            admit = delta_us(tt.start_ns, tt.dispatch_ns);
+            queue_prep = delta_us(tt.dispatch_ns, tt.first_post_ns);
+            wire_span = delta_us(tt.first_post_ns, tt.terminal_ns);
+            propagate = delta_us(tt.terminal_ns, tt.ready_ns);
+            slice_count = tt.slices.size();
+            bytes = tt.total_bytes;
+        }
+        os << "engine[tent] admit_us[" << admit << "] queue_prep_us["
+           << queue_prep << "] wire_span_us[" << wire_span
+           << "] propagate_us[" << propagate << "] slice_count[" << slice_count
+           << "] bytes[" << bytes << "]";
         return os.str();
     }
     int64_t submit = 0, queue = 0, urma = 0, teardown = 0, umin = 0, uavg = 0,

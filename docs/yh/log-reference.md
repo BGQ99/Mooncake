@@ -1459,7 +1459,18 @@ MC_UB_SLOW_SLICE_US` 的 slice 才发，**上限 8 行**（按 wire 降序），
 
 #### A. 写侧每请求两行（put/put_from/upsert/upsert_from，我方 breakdown[op] 体系）
 
-**主行 `breakdown[op]`** —— TENT 引擎：
+**主行 `breakdown[op]`** —— engine 标记由**进程引擎身份**（`isUsingTent()`）
+决定，不取决于是否有 timing 数据。TENT 引擎但当前 rail 不暴露任务级计时时
+（如 `MC_USE_TENT=1` + TCP 协议），主行仍打 `engine[tent]`，四相位为 0、
+`slice_count[0] bytes[0]`（诚实零值，非误标 classic）：
+
+```
+trace_id[..] breakdown[upsert] key[..] status[ok] size[131072] replicas[2] start_time[..] prep_total_us[52] ... put_start_us[0] engine[tent] admit_us[0] queue_prep_us[0] wire_span_us[0] propagate_us[0] slice_count[0] bytes[0] put_end_us[0] finalize_us[60] cache_invalidate_us[2] revoke_us[0] total_us[458]
+```
+
+TENT + UB rail（任务级计时可用）时四相位为真值：
+
+**主行 `breakdown[op]`** —— TENT 引擎（UB rail）：
 
 ```
 trace_id[18446744073] breakdown[upsert] key[mooncake_kvtest_0_0] status[ok] size[131072] replicas[2] start_time[2026-11-25 10:23:41.882310] prep_total_us[52] prep_buf_alloc_us[8] prep_memcpy_us[41] prep_split_us[3] checksum_us[29] prepare_us[4] query_us[57] put_start_us[0] engine[tent] admit_us[10] queue_prep_us[90] wire_span_us[150] propagate_us[4] slice_count[2] bytes[131072] put_end_us[0] finalize_us[60] cache_invalidate_us[2] revoke_us[0] total_us[458]

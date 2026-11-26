@@ -45,6 +45,11 @@ struct RequestTimingStash {
     // TENT-native task timing (mutually exclusive with ub_timing: a request is
     // served by exactly one engine).
     std::optional<TentTransferTiming> tent_timing;
+    // Engine identity of the process serving this request. This is the ground
+    // truth for the breakdown engine marker: tent_timing may be empty on a
+    // TENT engine whose rail does not expose task timing (e.g. TCP), and the
+    // marker must not fall back to classic on that account.
+    bool tent_engine = false;
     // Client-side submit time (slices + TE submit call), from TransferData.
     int64_t read_submit_us = 0;
 

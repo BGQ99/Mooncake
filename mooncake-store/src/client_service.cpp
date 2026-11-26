@@ -3471,6 +3471,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                                               std::vector<Slice>& slices,
                                               const ReplicateConfig& config) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        // Engine identity for the breakdown marker, captured before any early
+        // return so failures are attributed to the real engine too.
+        g_request_timing.tent_engine = transfer_engine_->isUsingTent();
         const bool breakdown_log =
             ShouldSampleStoreTransferDiagnostics(trace_id);
         const auto breakdown_start = std::chrono::steady_clock::now();
@@ -3787,6 +3790,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         const ObjectKey& key, std::vector<Slice>& slices,
         const ReplicateConfig& config, bool enable_upsert_from_diagnostics) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        // Engine identity for the breakdown marker, captured before any early
+        // return so failures are attributed to the real engine too.
+        g_request_timing.tent_engine = transfer_engine_->isUsingTent();
         const bool breakdown_log =
             enable_upsert_from_diagnostics &&
             mooncake::logging::ShouldSampleHiFreqLog(trace_id);
