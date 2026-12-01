@@ -651,9 +651,8 @@ int main(int argc, char **argv) {
     if (workload_failed.load(std::memory_order_acquire)) exit_code = 1;
     LOG(INFO) << "mooncake_kvtest shutdown: stopping notify sender";
     if (notify_sender) notify_sender->Stop();
-    LOG(INFO) << "mooncake_kvtest shutdown: draining reader dispatcher";
+    LOG(INFO) << "mooncake_kvtest shutdown: stopping reader dispatcher";
     if (dispatcher) {
-        dispatcher->Drain(std::chrono::seconds(5));
         dispatcher->StopNow();
         dispatcher->Stop();
     }
