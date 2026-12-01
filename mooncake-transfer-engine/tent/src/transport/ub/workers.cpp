@@ -714,8 +714,6 @@ void UbWorkers::deferPending(const PendingSlice& pending) {
 }
 
 Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
-    mooncake::transfer_diag::Scope perf_scope_SD_TENT_ROUTE(
-        PerfKey::SD_TENT_ROUTE);
     // Metadata sub-phase checkpoints for traced tasks: segment descriptor
     // resolved from cache -> buffer found -> metadata decoded -> remote
     // devices ordered.
@@ -911,8 +909,6 @@ Status UbWorkers::chooseAndResolveEndpoint(
     const PendingSlice& pending, Route& route,
     std::shared_ptr<UbEndpoint>& endpoint, UbPostPath& path,
     QuotaReservation& reservation) {
-    mooncake::transfer_diag::Scope perf_scope_SD_TENT_SELECT(
-        PerfKey::SD_TENT_SELECT);
     struct Candidate {
         std::shared_ptr<UbEndpoint> endpoint;
         UbPostPath path;

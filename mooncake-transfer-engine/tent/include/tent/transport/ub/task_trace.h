@@ -86,6 +86,8 @@ inline void recordUbTaskSpdiag(const UbTask& task, uint64_t batch) {
     mooncake::transfer_diag::interval(PerfKey::SD_TENT_TASK, snap.created_ns,
                                       snap.terminal_ns);
     uint64_t first = 0, last = 0;
+    // Phase metrics below are per slice, not per task. Route and Select are
+    // recorded only here so their ticks do not mix scopes and trace intervals.
     for (const auto& slice : task.slices()) {
         const auto s = slice->snapshot();
         if (s.queued_ns)
