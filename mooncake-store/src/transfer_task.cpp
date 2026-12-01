@@ -18,6 +18,7 @@
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
+#include "mooncake_logging.h"
 #include "store_diagnostics.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
@@ -1690,10 +1691,18 @@ void TransferEngineOperationState::check_task_status() {
         ec = ErrorCode::TRANSFER_FAIL;
     }
 
-    if (engine_.isUsingTent()) {
-        collect_tent_timing();
-    } else {
-        collect_ub_timing();
+    // Completion-path slice timing feeds only the breakdown diagnostics and
+    // costs a full per-slice snapshot per task, so gate it on the hifreq log
+    // sampling switch (MC_HIFREQ_LOG_SAMPLE_RATE): rate 0 disables collection
+    // entirely, otherwise collect for sampled requests and always on failure
+    // so error paths keep their diagnostics.
+    const bool timing_enabled = logging::HiFreqLogSampleRate() > 0.0;
+    if (timing_enabled && (collect_timing_ || ec != ErrorCode::OK)) {
+        if (engine_.isUsingTent()) {
+            collect_tent_timing();
+        } else {
+            collect_ub_timing();
+        }
     }
     set_result_internal(ec);
 }
@@ -1704,10 +1713,11 @@ void TransferEngineOperationState::collect_tent_timing() {
     bool has_any = false;
     for (size_t i = 0; i < batch_size_; ++i) {
         Transport::TaskPhaseTiming phase;
-        auto phase_status = engine_.getTaskPhaseTiming(batch_id_, i, phase);
         std::vector<Transport::SliceTiming> slices;
-        auto slice_status = engine_.getSliceTimings(batch_id_, i, slices);
-        if (!phase_status.ok() || !slice_status.ok()) continue;
+        // One engine timing snapshot supplies both views; the previous
+        // phase + slice calls each fetched (and walked) it separately.
+        auto status = engine_.getTaskTimingView(batch_id_, i, phase, slices);
+        if (!status.ok()) continue;
         // Task-level stamps share one clock domain across tasks (steady ns),
         // so earliest-first / latest-last aggregation is valid.
         if (phase.start_ts > 0 &&
@@ -3021,8 +3031,13 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         end_phase(&TransferEngineTrace::engine_submit_us);
     }
 
+    // Decide once, on the submitting (request) thread, whether this batch
+    // pays for slice-timing collection; see check_task_status() for how the
+    // flag combines with the failure path.
+    const bool collect_timing = logging::ShouldSampleHiFreqLog(
+        logging::CurrentTraceId());
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        engine_, batch_id, batch_size, /*trace_id=*/0, collect_timing);
     if (trace) {
         trace->submit_end = std::chrono::steady_clock::now();
         trace->state_create_us = ElapsedUs(phase_start, trace->submit_end);

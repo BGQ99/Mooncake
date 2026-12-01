@@ -308,6 +308,12 @@ class TransferEngine {
                            std::vector<Transport::SliceTiming>& timings);
     Status getTaskPhaseTiming(BatchID batch_id, size_t task_id,
                               Transport::TaskPhaseTiming& timing);
+    // Single-snapshot variant of getTaskPhaseTiming + getSliceTimings. Under
+    // TENT the engine timing record is fetched once instead of twice, so
+    // callers that need both views do not pay two full per-slice walks.
+    Status getTaskTimingView(BatchID batch_id, size_t task_id,
+                             Transport::TaskPhaseTiming& timing,
+                             std::vector<Transport::SliceTiming>& slices);
 
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
 

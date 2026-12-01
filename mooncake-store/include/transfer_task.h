@@ -451,13 +451,15 @@ struct TransferEngineTrace {
 class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size, uint64_t trace_id = 0)
+                                 size_t batch_size, uint64_t trace_id = 0,
+                                 bool collect_timing = false)
         : OperationState(trace_id),
           engine_(engine),
           tent_engine_(engine.getTentEngine().get()),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(getCurrentTimeInMilli()),
+          collect_timing_(collect_timing) {}
 
     ~TransferEngineOperationState();
     void log_wait_return();
@@ -502,6 +504,9 @@ class TransferEngineOperationState : public OperationState {
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    // Diagnostic slice-timing collection decision, sampled once at submit
+    // time from the request trace id (same switch as hifreq logs).
+    const bool collect_timing_;
     std::optional<UbTransferTiming> ub_timing_;
     std::optional<TentTransferTiming> tent_timing_;
     std::unique_ptr<TransferEngineTrace> trace_;
