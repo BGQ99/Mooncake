@@ -14,6 +14,8 @@
 
 #include <glog/logging.h>
 
+#include "glog_compat.h"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -24,6 +26,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -654,6 +658,10 @@ int main(int argc, char **argv) {
     if (workload_failed.load(std::memory_order_acquire)) exit_code = 1;
     LOG(INFO) << "mooncake_kvtest shutdown: stopping notify sender";
     if (notify_sender) notify_sender->Stop();
+    // Close idle keep-alive notification connections so peers whose servers
+    // are waiting on our keep-alive readers observe EOF and can exit too
+    // (breaks the mutual-wait deadlock between shutting-down instances).
+    if (http_client) http_client->CloseIdle();
     LOG(INFO) << "mooncake_kvtest shutdown: stopping reader dispatcher";
     if (dispatcher) {
         dispatcher->StopNow();
@@ -681,6 +689,22 @@ int main(int argc, char **argv) {
     }
     metrics.Stop();
     LOG(INFO) << "mooncake_kvtest shutdown: metrics persisted";
+    // Shutdown watchdog.  Everything from here (RPC/HTTP server stop, store
+    // teardown, glog shutdown) must finish quickly; metrics are already on
+    // disk, so forcing a hard exit loses nothing and turns a zombie pod into
+    // a WARN.  A detached thread is safe here: on the normal path the process
+    // exits first and the thread dies with it.
+    {
+        const int watchdog_exit_code = exit_code;
+        std::thread([watchdog_exit_code]() {
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+            fprintf(stderr,
+                    "mooncake_kvtest shutdown watchdog fired after 15s; "
+                    "forcing exit\n");
+            std::fflush(stderr);
+            std::_Exit(watchdog_exit_code);
+        }).detach();
+    }
     if (rpc_server) rpc_server->Stop();
     server.Stop();
     LOG(INFO) << "mooncake_kvtest shutdown: HTTP server stopped";
