@@ -12,7 +12,8 @@ set(_URMA_LOCAL_INCLUDE_DIRS
     ${UMDK_ROOT}
     $ENV{UMDK_ROOT}
     /usr/include/ub
-    /usr/include)
+    /usr/include
+    /usr/local/include)
 list(FILTER _URMA_LOCAL_INCLUDE_DIRS EXCLUDE REGEX "^$")
 
 # Use private search variables and clear their cache entries. Otherwise a
@@ -84,3 +85,19 @@ set(URMA_API_INCLUDE_DIR ${_URMA_API_INCLUDE_DIR})
 set(URMA_UBAGG_INCLUDE_DIR ${_URMA_UBAGG_INCLUDE_DIR})
 set(URMA_INCLUDE_DIRS ${urma_INCLUDE_DIR})
 message(STATUS "urma_INCLUDE_DIR: ${urma_INCLUDE_DIR}")
+
+# Export the imported target used by main's TENT backends as well as the
+# include variables used by the classic 930 UB transport.
+find_library(URMA_LIBRARY NAMES urma
+  HINTS ${URMA_ROOT} $ENV{URMA_ROOT} ${UMDK_ROOT} $ENV{UMDK_ROOT}
+  PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64
+  PATH_SUFFIXES lib lib64)
+if(NOT TARGET Urma::urma)
+  add_library(Urma::urma INTERFACE IMPORTED GLOBAL)
+  set_property(TARGET Urma::urma PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${urma_INCLUDE_DIR}")
+  if(URMA_LIBRARY)
+    set_property(TARGET Urma::urma PROPERTY INTERFACE_LINK_LIBRARIES "${URMA_LIBRARY}")
+  endif()
+endif()
+set(URMA_INCLUDE_DIR "${urma_INCLUDE_DIR}")
+set(URMA_FOUND TRUE)

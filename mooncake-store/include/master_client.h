@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <csignal>
 #include <map>
 #include <memory>
@@ -9,14 +10,17 @@
 #include <type_traits>
 #include <vector>
 #include <variant>
-#include <cstdlib>
 #include <boost/functional/hash.hpp>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_io/client_pool.hpp>
+#ifdef YLT_ENABLE_IBV
 #include <ylt/coro_io/ibverbs/ib_socket.hpp>
+#endif
 
 #include "environ.h"
 #include "client_metric.h"
+#include "config/rpc_protocol_config.h"
+#include "config/rpc_timeout_config.h"
 #include "mooncake_logging.h"
 #include "replica.h"
 #include "segment.h"
@@ -64,14 +68,47 @@ inline constexpr bool variant_contains_v =
 
 template <typename SocketConfigVariant>
 inline void MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
+#ifdef YLT_ENABLE_IBV
     if constexpr (variant_contains_v<SocketConfigVariant,
                                      coro_io::ib_socket_t::config_t>) {
         socket_config = coro_io::ib_socket_t::config_t{};
     }
+#endif
 }
 
-inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
+// Applies the RPC timeout overrides to any mooncake-store RPC client config.
+// Shared by the client->master pool and the store->store offload pool so the
+// two cannot drift. Absent overrides leave the caller's defaults in place.
+// A negative request timeout disables the per-request timer.
+template <typename ClientConfig>
+inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
+                                     const RpcTimeoutConfig& config) {
+    if (config.request_timeout.has_value()) {
+        client_config.request_timeout_duration = *config.request_timeout;
+    }
+    if (config.connect_timeout.has_value()) {
+        client_config.connect_timeout_duration = *config.connect_timeout;
+    }
+}
+
+inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
+    bool ha_enabled = false) {
     RpcClientPool::PoolConfig config;
+    if (ha_enabled) {
+        // HA monitor and heartbeat loops own the retry schedule. Keep each
+        // attempt bounded so a deleted pod IP that silently drops SYNs cannot
+        // block failover on YLT's default 4 x 30-second retry budget.
+        config.connect_retry_count = 0;
+        config.reconnect_wait_time = std::chrono::milliseconds{0};
+        config.client_config.connect_timeout_duration = std::chrono::seconds{1};
+    }
+
+    if (RpcProtocolConfig::FromEnvironment().use_rdma) {
+        MaybeEnableRdmaSocketConfig(config.client_config.socket_config);
+    }
+
+    ApplyRpcTimeoutOverrides(config.client_config,
+                             RpcTimeoutConfig::FromEnvironment());
     // Pool-level sizing & idle collection (MC_YLT_RPC_POOL_*). This config
     // feeds the request-serving accessors (client_accessor_ /
     // targeted_accessor_). Without this wiring the env vars only reached the
@@ -88,21 +125,6 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig() {
         Environ::Get().GetYltRpcPoolShortIdleTimeoutMs(
             config.short_connect_idle_timeout.count()));
 
-    const char* value = std::getenv("MC_RPC_PROTOCOL");
-    if (value && std::string_view(value) == "rdma") {
-        MaybeEnableRdmaSocketConfig(config.client_config.socket_config);
-    }
-
-    // Default request and connect timeouts remain coro_rpc's built-in 30s.
-    // A negative request timeout disables the per-request timer.
-    if (const char* timeout_ms = std::getenv("MC_RPC_TIMEOUT_MS")) {
-        config.client_config.request_timeout_duration =
-            std::chrono::milliseconds(std::atoll(timeout_ms));
-    }
-    if (const char* connect_ms = std::getenv("MC_RPC_CONNECT_TIMEOUT_MS")) {
-        config.client_config.connect_timeout_duration =
-            std::chrono::milliseconds(std::atoll(connect_ms));
-    }
     MC_LOG(INFO) << "Master RPC pool config: max_connection="
                  << config.max_connection << " idle_timeout_ms="
                  << config.idle_timeout.count()
@@ -122,37 +144,26 @@ class MasterClient {
                  std::string tenant_id = "default")
         : client_accessor_(GetStoreRpcClientIoContextPool(), 
                            detail::MakeMasterRpcClientPoolConfig()),
+          ha_control_client_accessor_(
+              GetStoreRpcClientIoContextPool(),
+              detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
+          ha_probe_client_accessor_(
+              GetStoreRpcClientIoContextPool(),
+              detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
           targeted_accessor_(GetStoreRpcClientIoContextPool(),
                              detail::MakeMasterRpcClientPoolConfig()),
           client_id_(client_id),
-          tenant_id_(NormalizeTenantId(std::move(tenant_id))),
-          metrics_(metrics) {
-        coro_io::client_pool<coro_rpc::coro_rpc_client>::pool_config
-            pool_conf{};
-        pool_conf.max_connection = Environ::Get().GetYltRpcPoolMaxConnection(
-            pool_conf.max_connection);
-        pool_conf.idle_timeout = std::chrono::milliseconds(
-            Environ::Get().GetYltRpcPoolIdleTimeoutMs(
-                pool_conf.idle_timeout.count()));
-        pool_conf.short_connect_idle_timeout = std::chrono::milliseconds(
-            Environ::Get().GetYltRpcPoolShortIdleTimeoutMs(
-                pool_conf.short_connect_idle_timeout.count()));
-
-        // Disable alive_detect to prevent stale reconnection logs after HA
-        // failover. Old client_pool objects remain in client_pools_ map and
-        // would otherwise continue probing failed addresses indefinitely. See
-        // PR #1642.
-        pool_conf.host_alive_detect_duration = std::chrono::seconds(0);
-        const char* value = std::getenv("MC_RPC_PROTOCOL");
-        if (value && std::string_view(value) == "rdma") {
-            detail::MaybeEnableRdmaSocketConfig(
-                pool_conf.client_config.socket_config);
-        }
-        client_pools_ =
-            std::make_shared<coro_io::client_pools<coro_rpc::coro_rpc_client>>(
-                pool_conf);
-    }
+          tenant_id_(std::move(tenant_id)),
+          metrics_(metrics) {}
+    // Drains in-flight RPCs before the pool member is released (#3909).
     ~MasterClient();
+
+    void EnableHaConnectionPolicy();
+    tl::expected<void, ErrorCode> PublishGatherEndpoint(
+        const std::string& owner, const std::string& endpoint,
+        bool remove = false);
+    tl::expected<std::string, ErrorCode> ResolveGatherEndpoint(
+        const std::string& owner);
 
     const std::string& tenant_id() const { return tenant_id_.value(); }
 
@@ -206,12 +217,31 @@ class MasterClient {
         const std::string& object_key);
 
     /**
+     * @brief Point-in-time existence check that grants no read lease
+     * @param object_key Key to query
+     * @return tl::expected<bool, ErrorCode> indicating exist or not at the
+     * time of the call; the object may still be evicted afterwards
+     */
+    [[nodiscard]] tl::expected<bool, ErrorCode> ProbeKey(
+        const std::string& object_key);
+
+    /**
      * @brief Checks if multiple objects exist
      * @param object_keys Vector of keys to query
      * @return Vector containing existence status for each key
      */
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& object_keys);
+
+    /**
+     * @brief Probe multiple objects, optionally leasing the last complete
+     * candidate. LastHitOnly leases the last all-true candidate in the results.
+     * @param object_keys Vector of keys to query
+     * @return Per-key existence results in input order
+     */
+    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchProbeKey(
+        const std::vector<std::string>& object_keys,
+        const GrantLeasePolicy& policy = {});
 
     /**
      * @brief Calculate Store-observed cache reuse metrics
@@ -292,6 +322,29 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
                         const std::string& tenant_id);
+
+    /**
+     * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.
+     *
+     * Backed by the admin read-only RPCs: the master grants no lease, does
+     * not trigger promotion-on-hit, and does not update valid_get metrics.
+     * Note the response still carries the master's default lease_ttl_ms
+     * value; callers that need lease semantics must force it to 0 (see
+     * Client::QueryReadOnly).
+     *
+     * Intended for best-effort background paths (e.g. SSD prefetch metadata
+     * classification) that must not perturb hot-path state.
+     */
+    [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
+    GetReplicaListReadOnly(const std::string& object_key);
+    [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
+    GetReplicaListReadOnly(const std::string& object_key,
+                           const std::string& tenant_id);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys,
+                                const std::string& tenant_id);
 
     /**
      * @brief Starts a put operation
@@ -591,6 +644,13 @@ class MasterClient {
         const UUID& client_id, bool enable_offloading);
 
     /**
+     * @brief Deregisters this client's local disk segment from the master,
+     * dropping the LOCAL_DISK replicas it owns. Idempotent.
+     */
+    [[nodiscard]] tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
+        const UUID& client_id);
+
+    /**
      * @brief 定向 MountLocalDiskSegment：向指定 submaster 注册 LOCAL_DISK 段
      * （不切换当前连接）。多 submaster 模式下 LOCAL_DISK 段与内存段对称，
      * 需挂载到所有 primary submaster，使任何 slot owner 都能本地执行
@@ -635,6 +695,28 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<bool, ErrorCode> PollRemoveAll();
 
+    WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
+        const BeginWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> CommitWeightImport(
+        const CommitWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> AbortWeightImport(
+        const AbortWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionView> GetWeightRevision(
+        const GetWeightRevisionRequest& request);
+    WeightRpcResult<ListWeightRevisionsResponse> ListWeightRevisions(
+        const ListWeightRevisionsRequest& request);
+    WeightRpcResult<WeightRevisionLease> AcquireWeightRevisionLease(
+        const AcquireWeightRevisionLeaseRequest& request);
+    WeightRpcResult<WeightRevisionLease> RenewWeightRevisionLease(
+        const RenewWeightRevisionLeaseRequest& request);
+    WeightRpcResult<void> ReleaseWeightRevisionLease(
+        const ReleaseWeightRevisionLeaseRequest& request);
+    WeightRpcResult<WeightResidencyOperation> StartWeightResidencyOperation(
+        const StartWeightResidencyOperationRequest& request);
+    WeightRpcResult<WeightResidencyOperation> QueryWeightOperation(
+        const QueryWeightOperationRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> DeleteWeightRevision(
+        const DeleteWeightRevisionRequest& request);
     /**
      * @brief 定向 PollRemoveAll：向指定 submaster 查询是否要求全量清空
      * SSD（不切换当前连接）。与 LOCAL_DISK 段全量挂载对称。
@@ -706,6 +788,22 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
     PromotionObjectHeartbeat(const UUID& client_id);
+
+    /**
+     * @brief Registers a prefetch (SSD->DRAM promotion) task on the master.
+     *
+     * Creates a promotion_tasks entry consumed by PromotionAllocStart, but
+     * deliberately bypasses the promotion-on-hit admission gate and the
+     * holder's heartbeat mailbox, keeping the dedicated prefetch path
+     * separate from promotion-on-hit. The caller must be the holder of the
+     * key's LOCAL_DISK replica (the master checks holder_id == client_id).
+     * Best-effort: PROMOTION_ALREADY_EXISTS means a MEMORY replica or an
+     * in-flight promotion already exists and the caller should skip quietly.
+     * The client's own tenant is used.
+     */
+    [[nodiscard]] tl::expected<void, ErrorCode> RegisterPrefetchTask(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id);
 
     /**
      * @brief 定向 PromotionObjectHeartbeat：向指定 submaster 拉取该 master
@@ -805,6 +903,13 @@ class MasterClient {
         const std::string& key, const std::string& tenant_id,
         const std::string& src_segment,
         const std::vector<std::string>& tgt_segments);
+    [[nodiscard]] tl::expected<CopyStartResponse, ErrorCode>
+    DynamicReplicaCopyStart(const std::string& key,
+                            const std::string& tenant_id,
+                            const std::string& src_segment,
+                            const std::vector<std::string>& tgt_segments,
+                            const UUID& dynamic_replication_lease_id,
+                            uint64_t dynamic_replication_version_epoch);
 
     /**
      * @brief End a copy operation
@@ -814,6 +919,10 @@ class MasterClient {
     [[nodiscard]] tl::expected<void, ErrorCode> CopyEnd(const std::string& key);
     [[nodiscard]] tl::expected<void, ErrorCode> CopyEnd(
         const std::string& key, const std::string& tenant_id);
+    [[nodiscard]] tl::expected<void, ErrorCode> DynamicReplicaCopyEnd(
+        const std::string& key, const std::string& tenant_id,
+        const UUID& dynamic_replication_lease_id,
+        uint64_t dynamic_replication_version_epoch);
 
     /**
      * @brief Revoke a copy operation
@@ -824,6 +933,10 @@ class MasterClient {
         const std::string& key);
     [[nodiscard]] tl::expected<void, ErrorCode> CopyRevoke(
         const std::string& key, const std::string& tenant_id);
+    [[nodiscard]] tl::expected<void, ErrorCode> DynamicReplicaCopyRevoke(
+        const std::string& key, const std::string& tenant_id,
+        const UUID& dynamic_replication_lease_id,
+        uint64_t dynamic_replication_version_epoch);
 
     /**
      * @brief Start a move operation
@@ -927,6 +1040,23 @@ class MasterClient {
         ReplicaType replica_type);
 
     /**
+     * @brief Evict a disk replica only if the master still records the
+     * replica the caller failed on. A master that predates this RPC answers
+     * with an unknown-handler error, so the caller can tell the precondition
+     * was never enforced.
+     * @param key The object key whose disk replica was evicted
+     * @param tenant_id The tenant scope of the object
+     * @param replica_type DISK, LOCAL_DISK, or DFS. DFS is accepted only for
+     * a KVCS object-storage replica through this conditional API.
+     * @param expected_replica_id The replica id the caller failed on
+     * @return true if evicted, false if the current record is a different
+     * replica (left untouched)
+     */
+    [[nodiscard]] tl::expected<bool, ErrorCode> EvictDiskReplicaIfCurrent(
+        const std::string& key, const std::string& tenant_id,
+        ReplicaType replica_type, ReplicaID expected_replica_id);
+
+    /**
      * @brief Batch notify master that disk replicas were evicted locally.
      * @param keys The evicted object keys
      * @param replica_type DISK or LOCAL_DISK
@@ -952,6 +1082,16 @@ class MasterClient {
      */
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
+        Args&&... args);
+
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_with_pool(
+        RpcClientPool& client_accessor, Args&&... args);
+
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode>
+    invoke_rpc_with_client_pool(
+        const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
         Args&&... args);
 
     /**
@@ -1075,6 +1215,9 @@ class MasterClient {
     };
 
     RpcClientPool client_accessor_;
+    RpcClientPool ha_control_client_accessor_;
+    RpcClientPool ha_probe_client_accessor_;
+    RpcDrainGuard rpc_drain_;
 
     // 定向 RPC 用独立 pool 访问器：后台心跳/全量 mount/unmount 用它直发指定
     // submaster，与业务请求的 client_accessor_（SwitchToSubmaster 切"当前地址"）
@@ -1100,6 +1243,7 @@ class MasterClient {
     mutable Mutex connect_mutex_;
     // The address which is passed to the coro_rpc_client
     std::string client_addr_param_ GUARDED_BY(connect_mutex_);
+    std::atomic<bool> ha_connection_policy_enabled_{false};
 };
 
 }  // namespace mooncake

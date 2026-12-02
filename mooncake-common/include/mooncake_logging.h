@@ -58,6 +58,11 @@ class AsyncLogMessage {
 
 void FlushAsyncLogs();
 
+// Implements lazy stream evaluation, including all operator<< arguments.
+struct LogMessageVoidify {
+    void operator&(std::ostream&) const {}
+};
+
 }  // namespace mooncake::logging
 
 #define MC_LOG(severity)                                                     \
@@ -68,9 +73,21 @@ void FlushAsyncLogs();
                                        _mc_log_enabled)                      \
         .stream()
 
-#define MC_VLOG(level)                                                   \
-    for (bool _mc_log_enabled = mooncake::logging::ShouldVLog(level);    \
-         _mc_log_enabled; _mc_log_enabled = false)                       \
-    mooncake::logging::AsyncLogMessage(__FILE__, __LINE__, google::INFO, \
-                                       _mc_log_enabled)                  \
-        .stream()
+#define MC_LOG_SAMPLED(severity)                      \
+    !(mooncake::logging::ShouldSampleHiFreqLog(       \
+          mooncake::logging::CurrentTraceId()) &&     \
+      mooncake::logging::ShouldLog(google::severity)) \
+        ? (void)0                                     \
+        : mooncake::logging::LogMessageVoidify() &    \
+              mooncake::logging::AsyncLogMessage(     \
+                  __FILE__, __LINE__, google::severity, true).stream()
+
+#define MC_VLOG(level)                             \
+    !(mooncake::logging::ShouldVLog(level) &&      \
+      mooncake::logging::ShouldSampleHiFreqLog(    \
+          mooncake::logging::CurrentTraceId()) &&  \
+      mooncake::logging::ShouldLog(google::INFO))  \
+        ? (void)0                                  \
+        : mooncake::logging::LogMessageVoidify() & \
+              mooncake::logging::AsyncLogMessage(  \
+                  __FILE__, __LINE__, google::INFO, true).stream()

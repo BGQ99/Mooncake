@@ -1,4 +1,19 @@
 find_package(yaml-cpp REQUIRED)
+# Prefer the selected YLT's headers, even when reconfiguring an existing build.
+find_path(
+  _mooncake_ylt_asio_include_dir asio.hpp
+  HINTS ${_mooncake_ylt_asio_hints}
+  PATH_SUFFIXES ylt/thirdparty
+  NO_DEFAULT_PATH)
+if(_mooncake_ylt_asio_include_dir)
+  set(ASIO_INCLUDE_DIR "${_mooncake_ylt_asio_include_dir}")
+else()
+  find_path(ASIO_INCLUDE_DIR asio.hpp)
+endif()
+unset(_mooncake_ylt_asio_include_dir CACHE)
+if(NOT ASIO_INCLUDE_DIR)
+  message(FATAL_ERROR "standalone Asio headers not found")
+endif()
 
 set(MOONCAKE_COMMON_SOURCES crc_checksum.cpp default_config.cpp environ.cpp
                             rpc_client_io_context.cpp    mooncake_logging.cpp
@@ -8,6 +23,7 @@ add_library(asio_shared SHARED asio_impl.cpp)
 
 target_compile_definitions(asio_shared PUBLIC ASIO_SEPARATE_COMPILATION
                                               ASIO_DYN_LINK)
+target_include_directories(asio_shared PUBLIC ${ASIO_INCLUDE_DIR})
 
 set_target_properties(
   asio_shared
@@ -18,6 +34,7 @@ set_target_properties(
              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/mooncake-common")
 
 target_link_libraries(asio_shared PUBLIC pthread yalantinglibs::yalantinglibs)
+install(TARGETS asio_shared DESTINATION lib)
 
 # Static, PIC twin of asio_shared for consumers that absorb asio into their own
 # shared object instead of taking a DT_NEEDED on libasio.so (see
@@ -35,18 +52,19 @@ endif()
 
 add_library(mooncake_common ${MOONCAKE_COMMON_SOURCES})
 
+# Internal headers under src/ (e.g. environ.h) are only visible to in-tree
+# targets and are not part of the installed interface.
 target_include_directories(
   mooncake_common
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(mooncake_common PUBLIC asio_shared yaml-cpp jsoncpp
-    glog::glog
-    gflags::gflags
-    yalantinglibs::yalantinglibs)
+target_link_libraries(
+  mooncake_common PUBLIC asio_shared yaml-cpp JsonCpp::JsonCpp
+                         yalantinglibs::yalantinglibs glog::glog gflags::gflags)
 
 if(BUILD_SHARED_LIBS)
+  set_target_properties(mooncake_common PROPERTIES INSTALL_RPATH "$ORIGIN")
   install(TARGETS mooncake_common DESTINATION lib)
 endif()
-
-install(TARGETS asio_shared DESTINATION lib)

@@ -15,21 +15,34 @@
 #ifndef MULTI_TRANSPORT_H_
 #define MULTI_TRANSPORT_H_
 
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "transport/transport.h"
+#include "task_congestion_status.h"
 #include "scheduler/scheduler_core.h"
 
 namespace mooncake {
+class TransferEngineImpl;
 class TransferEngineImplTestPeer;
+class MultiTransportTestPeer;
+class MultiTransportBatchTestPeer;
 
 class MultiTransport {
+    friend class TransferEngineImpl;
     friend class TransferEngineImplTestPeer;
+    friend class MultiTransportTestPeer;
+    friend class MultiTransportBatchTestPeer;
 
    public:
     using BatchID = Transport::BatchID;
     using TransferRequest = Transport::TransferRequest;
     using TransferStatus = Transport::TransferStatus;
+    using TransferStatusEnum = Transport::TransferStatusEnum;
     using BatchDesc = Transport::BatchDesc;
 
     MultiTransport(std::shared_ptr<TransferMetadata> metadata,
@@ -37,13 +50,22 @@ class MultiTransport {
 
     ~MultiTransport();
 
+    struct ScatterSubmission {
+        BatchID batch_id = static_cast<BatchID>(-1);
+        std::vector<size_t> task_sizes;
+    };
+
     BatchID allocateBatchID(size_t batch_size);
 
+    // An OK or BatchCleanupDeferred return invalidates batch_id. A deferred
+    // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries);
 
+    Status submitScatter(const std::vector<TransferRequest> &entries,
+                         ScatterSubmission &submission);
     // Configure before submitting any batches. Scheduling is opt-in.
     Status configureScheduling(const scheduling::SchedulerConfig &config);
     Status submitScheduledTransfer(
@@ -58,7 +80,20 @@ class MultiTransport {
 
     Status getTransferStatus(BatchID batch_id, size_t task_id,
                              TransferStatus &status);
-    Status getBatchTransferStatus(BatchID batch_id, TransferStatus &status);
+
+    Status getTaskCongestionState(BatchID batch_id, size_t task_id,
+                                  TaskCongestionState &state) const;
+
+    Status getTaskCongestionDetail(BatchID batch_id, size_t task_id,
+                                   TaskCongestionDetail &detail) const;
+
+    Status getScatterRequestStatuses(
+        BatchID batch_id, size_t task_id,
+        std::vector<TransferStatusEnum> &request_statuses);
+
+    // walk_tasks skips the finished-task counter shortcut and asks every task.
+    Status getBatchTransferStatus(BatchID batch_id, TransferStatus &status,
+                                  bool walk_tasks = false);
 
     // Read-only per-slice timing samples of one task (observability). Valid
     // only after the task reached a terminal state; returns InvalidArgument
@@ -72,10 +107,11 @@ class MultiTransport {
     Transport *getTransport(const std::string &proto);
 
     /**
-     * @brief Check if TCP is the only installed transport.
+     * @brief Check if TCP is the only installed host transport.
      *
-     * When only TCP transport is available (no RDMA, NVLink, etc.),
-     * local memcpy is preferred over TCP loopback for same-host transfers.
+     * When only TCP is available (no RDMA, NVLink, etc.), local memcpy is
+     * preferred over TCP loopback for same-host transfers. POSIX SHM is
+     * intra-node only and does not change this classification.
      */
     bool isTcpOnly() const;
 
@@ -84,7 +120,45 @@ class MultiTransport {
     void *getBaseAddr();
 
    private:
-    Status selectTransport(const TransferRequest &entry, Transport *&transport);
+    Status freeBatchID(BatchID batch_id,
+                       const std::function<void()> &before_delete);
+
+    Status submitTransfer(BatchID batch_id,
+                          const std::vector<TransferRequest> &entries,
+                          std::vector<size_t> *task_sizes);
+
+    Status selectTransports(const std::vector<TransferRequest> &entries,
+                            std::vector<Transport *> &transports);
+
+    // Stamp a task's submission time and direction for the metrics, before it
+    // is posted to its transport.
+    static void recordTaskStart(Transport::TransferTask &task,
+                                const TransferRequest &request);
+
+    // Record `task` in the metrics once, on the first poll or batch free that
+    // observes a terminal `status` (COMPLETED, FAILED, CANCELED or TIMEOUT).
+    static void recordTaskEnd(Transport::TransferTask &task,
+                              const TransferStatus &status);
+
+    // Record a finished `task` from the outcome the event-driven completion
+    // callback saved, or else from its slice counters.
+    static void recordFinishedTask(Transport::TransferTask &task);
+
+    // True while the metrics record tasks.
+    static bool metricsEnabled();
+
+    // If `allows_reuse` is non-null it is written on every return. True means
+    // this segment's transport is a function of `target_id` only, so the
+    // caller may reuse the returned pointer for later requests with the same
+    // `target_id`. False for mixed-protocol segments (comma in `protocol`) and
+    // invalid IDs. Passing nullptr skips the flag.
+    Status selectTransport(const TransferRequest &entry, Transport *&transport,
+                           bool *allows_reuse = nullptr);
+
+    Status tryFreeBatchID(BatchID batch_id,
+                          const std::function<void()> &before_delete);
+
+    void deferredCleanupLoop();
 
 #ifdef ENABLE_MULTI_PROTOCOL
     Status mp_selectTransport(const TransferRequest &entry,
@@ -98,6 +172,13 @@ class MultiTransport {
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
+
+    std::mutex deferred_cleanup_mutex_;
+    std::condition_variable deferred_cleanup_cv_;
+    std::unordered_map<BatchID, std::function<void()>>
+        deferred_cleanup_batches_;
+    bool stop_deferred_cleanup_ = false;
+    std::thread deferred_cleanup_thread_;
     // Destroy first: drain scheduled work while transports still exist.
     std::unique_ptr<scheduling::SchedulerCore> scheduler_;
 };

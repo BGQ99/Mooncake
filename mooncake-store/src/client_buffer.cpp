@@ -8,7 +8,7 @@
 #include <fcntl.h>     // For O_CREAT, O_RDWR
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 
-#include "utils.h"
+#include "common/client_buffer_allocation.h"
 
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -18,9 +18,9 @@ namespace mooncake {
 
 std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
     size_t size, const std::string& protocol, bool use_hugepage,
-    bool use_spdk_dma) {
-    return std::shared_ptr<ClientBufferAllocator>(
-        new ClientBufferAllocator(size, protocol, use_hugepage, use_spdk_dma));
+    std::shared_ptr<DmaBufferAllocator> dma_allocator) {
+    return std::shared_ptr<ClientBufferAllocator>(new ClientBufferAllocator(
+        size, protocol, use_hugepage, std::move(dma_allocator)));
 }
 
 std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
@@ -29,14 +29,13 @@ std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
         new ClientBufferAllocator(addr, size, protocol));
 }
 
-ClientBufferAllocator::ClientBufferAllocator(size_t size,
-                                             const std::string& protocol,
-                                             bool use_hugepage,
-                                             bool use_spdk_dma)
+ClientBufferAllocator::ClientBufferAllocator(
+    size_t size, const std::string& protocol, bool use_hugepage,
+    std::shared_ptr<DmaBufferAllocator> dma_allocator)
     : buffer_size_(size),
       use_hugepage_(use_hugepage),
       protocol(protocol),
-      use_spdk_dma_(use_spdk_dma) {
+      dma_allocator_(std::move(dma_allocator)) {
     if (size == 0) {
         buffer_ = nullptr;
         allocator_ = nullptr;
@@ -60,7 +59,7 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
 #endif
         {
             buffer_ = allocate_buffer_allocator_memory(
-                size, protocol, alignment, use_spdk_dma_);
+                size, protocol, alignment, dma_allocator_.get());
         }
     }
     if (!buffer_) {
@@ -86,7 +85,7 @@ ClientBufferAllocator::~ClientBufferAllocator() {
         if (use_hugepage_) {
             free_buffer_mmap_memory(buffer_, buffer_size_);
         } else {
-            free_memory(protocol, buffer_, use_spdk_dma_);
+            free_memory(protocol, buffer_, dma_allocator_.get());
         }
     }
 }
@@ -172,6 +171,8 @@ uint64_t calculate_total_size(const Replica::Descriptor& replica) {
         total_length = disk_descriptor.object_size;
     } else if (replica.is_local_disk_replica()) {
         total_length = replica.get_local_disk_descriptor().object_size;
+    } else if (replica.is_dfs_replica()) {
+        total_length = replica.get_dfs_descriptor().object_size;
     } else if (replica.is_nof_replica()) {
         total_length = replica.get_nof_descriptor().buffer_descriptor.size_;
     } else if (replica.is_vsegment_replica()) {
@@ -197,6 +198,9 @@ int allocateSlices(std::vector<Slice>& slices,
     } else if (replica.is_local_disk_replica()) {
         slices.emplace_back(
             Slice{buffer_ptr, replica.get_local_disk_descriptor().object_size});
+    } else if (replica.is_dfs_replica()) {
+        slices.emplace_back(
+            Slice{buffer_ptr, replica.get_dfs_descriptor().object_size});
     } else if (replica.is_nof_replica()) {
         auto& handle = replica.get_nof_descriptor().buffer_descriptor;
         void* chunk_ptr = buffer_ptr;

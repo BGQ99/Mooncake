@@ -373,9 +373,9 @@ git config --global http.sslVerify true
 ### 4.1 master运行脚本
 
 ```bash
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 
 export MOONCAKE_SNAPSHOT_LOCAL_PATH=/home/mooncake_snapshot
 export MOONCAKE_AWS_ACCESS_KEY_ID="admin"
@@ -416,14 +416,16 @@ export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/home/mooncake_ssd
 export MC_STORE_CLIENT_METRIC=0
 export MC_STORE_CLIENT_METRIC_INTERVAL=3
 export MC_URMA_BONDING_MULTIPATH_ENABLE=on
+export MC_URMA_BONDING_MODE=BALANCE
+export MC_URMA_BONDING_LEVEL=PORT
 export MC_HIFREQ_LOG_SAMPLE_RATE=1
 export MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT=1
 export GLOG_v=1
 export MC_LOG_DIR="/home/client_log"
 
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 
 mooncake_client \
     --host=<node1 ip> \
@@ -438,6 +440,11 @@ mooncake_client \
     --enable_offload=true
 ```
 
+`MC_URMA_BONDING_MODE` 支持 `BALANCE`、`STANDALONE`、`ACTIVE-BACKUP`；
+`MC_URMA_BONDING_LEVEL` 支持 `IODIE`、`PORT`。未设置 mode 时继续由
+`MC_URMA_BONDING_MULTIPATH_ENABLE` 推导 `BALANCE` 或 `STANDALONE`，未设置
+level 时默认为 `PORT`。
+
 ### 4.3 数据写入脚本
 
 ```bash
@@ -451,9 +458,9 @@ export MC_URMA_BONDING_MULTIPATH_ENABLE=on
 export MC_HIFREQ_LOG_SAMPLE_RATE=1
 export MC_URMA_ACTIVE_PORT=0
 
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 
 export MC_LOG_DIR="/home/w00889253/client_log"
 
@@ -493,9 +500,9 @@ export MC_URMA_BONDING_MULTIPATH_ENABLE=on
 export MC_HIFREQ_LOG_SAMPLE_RATE=1
 export MC_URMA_ACTIVE_PORT=0
 
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 
 export MC_LOG_DIR="/home/w00889253/client_log"
 
@@ -700,9 +707,9 @@ export MC_URMA_BONDING_MULTIPATH_ENABLE=on
 export MC_HIFREQ_LOG_SAMPLE_RATE=0
 export MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT=1(重要，确保所有key存入到磁盘当中）
 
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 mooncake_client \
     --host=<node1 ip> \
     --metadata_server=http://<node1 ip>:9109/metadata \
@@ -731,9 +738,9 @@ export MC_URMA_BONDING_MULTIPATH_ENABLE=on
 export MC_HIFREQ_LOG_SAMPLE_RATE=0
 export MC_URMA_ACTIVE_PORT=0
 
-export URMA_RPC_ENABLE=0
-export URMA_RPC_DEVICE=bonding_dev_0
-export URMA_RPC_EID_INDEX=0
+export MC_YLT_URMA_ENABLE=0
+export MC_YLT_URMA_DEVICE=bonding_dev_0
+export MC_YLT_URMA_EID_INDEX=0
 
 stress_cluster_bench \
         --metadata-server='http://<node1 ip>:9109/metadata' \

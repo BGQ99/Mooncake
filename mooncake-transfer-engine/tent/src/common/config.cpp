@@ -22,14 +22,45 @@
 
 namespace mooncake {
 namespace tent {
+namespace {
+
+void collectConfigPaths(const json& node, const std::string& prefix,
+                        std::vector<std::string>& paths) {
+    // A default-constructed Config has a null root and represents an empty
+    // configuration whose callers rely entirely on defaults.
+    if (prefix.empty() && node.is_null()) return;
+    if (!node.is_object()) {
+        paths.push_back(prefix);
+        return;
+    }
+    if (node.empty()) {
+        if (!prefix.empty()) paths.push_back(prefix);
+        return;
+    }
+
+    for (auto it = node.begin(); it != node.end(); ++it) {
+        std::string path = prefix.empty() ? it.key() : prefix + "/" + it.key();
+        collectConfigPaths(it.value(), path, paths);
+    }
+}
+
+}  // namespace
+
 Status Config::load(const std::string& content) {
     std::lock_guard<std::mutex> lock(mutex_);
     try {
         config_data_ = json::parse(content);
         return Status::OK();
-    } catch (const std::exception& e) {
-        return Status::InvalidArgument(std::string("Invalid JSON: ") +
-                                       e.what() + LOC_MARK);
+    } catch (const json::parse_error& e) {
+        // what() includes the last input token, which may contain credentials.
+        return Status::InvalidArgument("Invalid JSON: parse error " +
+                                       std::to_string(e.id) + " at byte " +
+                                       std::to_string(e.byte) + LOC_MARK);
+    } catch (const json::exception& e) {
+        return Status::InvalidArgument("Invalid JSON: parse error " +
+                                       std::to_string(e.id) + LOC_MARK);
+    } catch (const std::exception&) {
+        return Status::InvalidArgument("Invalid JSON: parsing failed" LOC_MARK);
     }
 }
 
@@ -49,10 +80,68 @@ std::string Config::dump(int indent) const {
     return config_data_.dump(indent);
 }
 
+bool Config::dumpSubtree(const std::string& key_path, std::string* out) const {
+    if (!out || key_path.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const json* node = &config_data_;
+    std::string::size_type start = 0;
+    bool nested_found = true;
+    while (start < key_path.size()) {
+        auto pos = key_path.find(kDelimiter, start);
+        auto segment = key_path.substr(start, pos - start);
+        start = (pos == std::string::npos) ? key_path.size() : pos + 1;
+        if (segment.empty()) continue;
+        auto it = node->find(segment);
+        if (it == node->end()) {
+            nested_found = false;
+            break;
+        }
+        node = &(*it);
+    }
+    if (nested_found && !node->is_null()) {
+        *out = node->dump();
+        return true;
+    }
+    auto flat_it = config_data_.find(key_path);
+    if (flat_it != config_data_.end() && !flat_it->is_null()) {
+        *out = flat_it->dump();
+        return true;
+    }
+    return false;
+}
+
+std::shared_ptr<const Config> Config::freeze() const {
+    auto frozen = std::make_shared<Config>();
+    std::lock_guard<std::mutex> lock(mutex_);
+    frozen->config_data_ = config_data_;
+    return frozen;
+}
+
+std::vector<std::string> Config::paths() const {
+    std::vector<std::string> paths;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        collectConfigPaths(config_data_, "", paths);
+    }
+    std::sort(paths.begin(), paths.end());
+    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    return paths;
+}
+
 static inline void setConfig(Config& config, const std::string& env_key,
                              const std::string& config_key) {
     const char* val = std::getenv(env_key.c_str());
     if (val) config.setFromString(config_key, std::string(val));
+}
+
+// Bool env vars: setFromString() stores "1" as int, so get(..., false) misses
+// it.
+static inline void setBoolConfig(Config& config, const std::string& env_key,
+                                 const std::string& config_key) {
+    const char* val = std::getenv(env_key.c_str());
+    if (!val) return;
+    config.set(config_key,
+               ConfigHelper::parseBool(val, config.get(config_key, false)));
 }
 
 // Like setConfig, but parses the env value as a comma-separated list and
@@ -73,6 +162,47 @@ static inline void setArrayConfig(Config& config, const std::string& env_key,
     if (!items.empty()) config.set(config_key, items);
 }
 
+static std::string normalizeBondingToken(const char* value) {
+    std::string token(value);
+    const auto first = token.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = token.find_last_not_of(" \t\r\n");
+    token = token.substr(first, last - first + 1);
+    std::transform(token.begin(), token.end(), token.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::toupper(c));
+                   });
+    std::replace(token.begin(), token.end(), '_', '-');
+    return token;
+}
+
+static void setBondingConfig(Config& config, const char* env_key,
+                             const char* config_key, const char* first_value,
+                             const char* second_value,
+                             const char* third_value = nullptr) {
+    const char* value = std::getenv(env_key);
+    if (!value || *value == '\0') return;
+    const auto token = normalizeBondingToken(value);
+    if (token == first_value || token == second_value ||
+        (third_value != nullptr && token == third_value)) {
+        config.set(config_key, token);
+        LOG(INFO) << env_key << " is " << token;
+        return;
+    }
+    std::string expected = std::string(first_value) + "|" + second_value;
+    if (third_value != nullptr) expected += std::string("|") + third_value;
+    LOG(WARNING) << "Ignore " << env_key << "='" << value
+                 << "': expected " << expected;
+}
+
+void ConfigHelper::forceTcp(Config& config) {
+    config.set("transports/force_tcp", true);
+    config.set("transports/tcp/enable", true);
+    config.set("transports/rdma/enable", false);
+    config.set("transports/hp_tcp/enable", false);
+    config.set("transports/fabric/enable", false);
+}
+
 Status ConfigHelper::loadFromEnv(Config& config) {
     const char* conf_str = std::getenv("MC_TENT_CONF");
     Status status = Status::OK();
@@ -82,9 +212,8 @@ Status ConfigHelper::loadFromEnv(Config& config) {
         try {
             is_file = std::filesystem::exists(conf);
         } catch (const std::filesystem::filesystem_error& e) {
-            LOG(WARNING) << "Failed to check file existence for MC_TENT_CONF="
-                         << conf << ": " << e.what()
-                         << ", treating as JSON string";
+            LOG(WARNING) << "Failed to check MC_TENT_CONF as a file: "
+                         << e.code().message() << ", treating as JSON string";
         }
         if (is_file) {
             status = config.loadFile(conf);
@@ -105,6 +234,13 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     }
 
     // Legacy keys for backward compatibility (MC_* env vars)
+    setConfig(config, "MOONCAKE_LOCAL_HOSTNAME", "rpc_server_hostname");
+    if (std::getenv("MC_FORCE_TCP")) {
+        forceTcp(config);
+        LOG(INFO)
+            << "MC_FORCE_TCP is set, forcing TENT memory transfers to use TCP";
+    }
+    setBoolConfig(config, "MC_MNNVL_EGM", "transports/mnnvl/egm");
     setConfig(config, "MC_RDMA_BIND_ADDRESS", "transports/rdma/bind_address");
     setConfig(config, "MC_NUM_CQ_PER_CTX",
               "transports/rdma/device/num_cq_list");
@@ -120,6 +256,8 @@ Status ConfigHelper::loadFromEnv(Config& config) {
               "transports/rdma/endpoint/qp_mul_factor");
     setConfig(config, "MC_MAX_SGE", "transports/rdma/endpoint/max_sge");
     setConfig(config, "MC_MAX_WR", "transports/rdma/endpoint/max_qp_wr");
+    setConfig(config, "MC_TENT_RDMA_SIGNAL_INTERVAL",
+              "transports/rdma/endpoint/signal_interval");
     setConfig(config, "MC_MAX_INLINE",
               "transports/rdma/endpoint/max_inline_bytes");
     setConfig(config, "MC_PKEY_INDEX", "transports/rdma/endpoint/pkey_index");
@@ -133,10 +271,12 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     setConfig(config, "MC_SLICE_SIZE", "transports/rdma/workers/block_size");
     setConfig(config, "MC_RETRY_CNT",
               "transports/rdma/workers/max_retry_count");
-    setConfig(config, "MC_DISABLE_GPU_DIRECT_RDMA",
-              "transports/rdma/disable_gpu_direct_rdma");
-    setConfig(config, "MC_LOG_RDMA_SLICE_AFFINITY",
-              "transports/rdma/log_slice_affinity");
+    setBoolConfig(config, "MC_DISABLE_GPU_DIRECT_RDMA",
+                  "transports/rdma/disable_gpu_direct_rdma");
+    setBoolConfig(config, "MC_LOG_RDMA_SLICE_AFFINITY",
+                  "transports/rdma/log_slice_affinity");
+    setBoolConfig(config, "MC_STRICT_LOCAL_NUMA",
+                  "transports/rdma/strict_local_numa");
     // Restrict which RDMA NICs the engine discovers/uses (comma-separated
     // device names). MC_TE_FILTERS is an allow-list — same name and semantics
     // as the legacy Transfer Engine's device whitelist, so a single env works
@@ -145,6 +285,38 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // Consumed by filterInfiniBandDevices() in the platform probes.
     setArrayConfig(config, "MC_TE_FILTERS", "topology/rdma_whitelist");
     setArrayConfig(config, "MC_TE_FILTERS_EXCLUDE", "topology/rdma_blacklist");
+    // Keep the classic TE variable names and accepted values so the same
+    // deployment environment configures bonding under either engine.
+    setBondingConfig(config, "MC_URMA_BONDING_MODE",
+                     "transports/ub/bonding_mode", "BALANCE", "STANDALONE",
+                     "ACTIVE-BACKUP");
+    setBondingConfig(config, "MC_URMA_BONDING_LEVEL",
+                     "transports/ub/bonding_level", "IODIE", "PORT");
+    setBondingConfig(config, "MC_URMA_TRANS_MODE", "transports/ub/trans_mode",
+                     "RC", "RM", "UM");
+    setBoolConfig(config, "MC_UB_NUMA_AFFINITY_ENABLE",
+                  "transports/ub/numa_affinity");
+    setBoolConfig(config, "MC_UB_ELECTRICAL_NETWORK_ENABLE",
+                  "transports/ub/electrical_network");
+    // Classic TE custom topology file path. Maps into TENT config so the same
+    // MC_CUSTOM_TOPO_JSON works under MC_USE_TENT. Inline
+    // topology/priority_matrix in MC_TENT_CONF still takes precedence.
+    setConfig(config, "MC_CUSTOM_TOPO_JSON", "topology/custom_json_path");
+    // TENT RPC server io_context threads. TCP SendData/RecvData copies are
+    // offloaded onto the blocking executor; this pool still reads the RPC
+    // attachments. When TCP is enabled and this key is unset, the engine
+    // defaults to several threads so concurrent bulk transfers are not
+    // serialized on one io_context.
+    setConfig(config, "MC_TENT_RPC_THREADS", "rpc_server_threads");
+    // io_uring staging pool: pinned host slots allocated once at install()
+    // for requests that need a bounce buffer (device memory or unaligned
+    // host memory). The size keys only apply when pinned_staging is on.
+    setBoolConfig(config, "MC_IOURING_PINNED_STAGING",
+                  "transports/io_uring/pinned_staging");
+    setConfig(config, "MC_IOURING_STAGING_SLOT_KB",
+              "transports/io_uring/staging_slot_kb");
+    setConfig(config, "MC_IOURING_STAGING_SLOTS",
+              "transports/io_uring/staging_slots");
     return status;
 }
 
@@ -168,7 +340,14 @@ bool ConfigHelper::parseBool(const std::string& str, bool default_value) {
 
 int ConfigHelper::parseInt(const std::string& str, int default_value) {
     try {
-        return std::stoi(str);
+        size_t parsed = 0;
+        int value = std::stoi(str, &parsed);
+        if (parsed != str.size()) {
+            LOG(WARNING) << "Invalid integer value '" << str
+                         << "', using default: " << default_value;
+            return default_value;
+        }
+        return value;
     } catch (const std::exception& e) {
         LOG(WARNING) << "Failed to parse integer '" << str << "': " << e.what()
                      << ", using default: " << default_value;
@@ -179,7 +358,13 @@ int ConfigHelper::parseInt(const std::string& str, int default_value) {
 uint16_t ConfigHelper::parsePort(const std::string& str,
                                  uint16_t default_value) {
     try {
-        int port = std::stoi(str);
+        size_t parsed = 0;
+        int port = std::stoi(str, &parsed);
+        if (parsed != str.size()) {
+            LOG(WARNING) << "Invalid port value '" << str
+                         << "', using default: " << default_value;
+            return default_value;
+        }
         if (port > 0 && port <= 65535) {
             return static_cast<uint16_t>(port);
         } else {

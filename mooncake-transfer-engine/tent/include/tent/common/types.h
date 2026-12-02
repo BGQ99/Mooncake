@@ -55,6 +55,14 @@ enum TransportType : int {
     AscendDirect,
     SUNRISE_LINK,
     TPU,
+    UB,
+    MPCOMM,
+    HP_TCP,
+    XPU,
+    HYLINK,
+    FABRIC,
+    MLU,
+    MEMFABRIC,
     // Sentinel: must remain the last enumerator.
     kNumTransportTypes,
 };
@@ -90,6 +98,22 @@ inline const char* transportTypeName(TransportType type) {
             return "sunrise_link";
         case TPU:
             return "tpu";
+        case UB:
+            return "ub";
+        case MPCOMM:
+            return "mpcomm";
+        case HP_TCP:
+            return "hp_tcp";
+        case MLU:
+            return "mlu";
+        case XPU:
+            return "xpu";
+        case HYLINK:
+            return "hylink";
+        case FABRIC:
+            return "fabric";
+        case MEMFABRIC:
+            return "memfabric";
         case kNumTransportTypes:
             return "unknown";
     }
@@ -108,6 +132,14 @@ inline TransportType parseTransportType(const std::string& str) {
     if (str == "ascend") return AscendDirect;
     if (str == "sunrise_link") return SUNRISE_LINK;
     if (str == "tpu") return TPU;
+    if (str == "ub") return UB;
+    if (str == "mpcomm") return MPCOMM;
+    if (str == "hp_tcp") return HP_TCP;
+    if (str == "xpu") return XPU;
+    if (str == "mlu") return MLU;
+    if (str == "hylink") return HYLINK;
+    if (str == "fabric") return FABRIC;
+    if (str == "memfabric") return MEMFABRIC;
     return UNSPEC;
 }
 
@@ -119,6 +151,38 @@ enum class IntentType : int {
     CHECKPOINT,
     WEIGHT_LOADING,
     STAGING_INTERNAL,
+};
+
+// Observability-only per-slice timing snapshot for a terminal task.
+// Timestamps are steady_clock nanoseconds since epoch (the same clock the UB
+// transport stamps internally). All fields except `offset`/`length` may be 0
+// when the corresponding checkpoint was not recorded.
+struct TentSliceTiming {
+    uint64_t offset{0};          // byte offset within the task request
+    size_t length{0};            // slice length in bytes
+    uint64_t queued_ns{0};       // enqueued onto a worker queue
+    uint64_t dequeued_ns{0};     // dequeued by a posting worker
+    uint64_t route_ready_ns{0};  // route / remote metadata resolved
+    uint64_t path_selected_ns{0};  // endpoint + quota selected
+    uint64_t segments_ready_ns{0};  // local + remote segments ready
+    uint64_t posted_ns{0};       // post committed to the device
+    uint64_t post_returned_ns{0};  // post call returned
+    uint64_t done_ns{0};         // completion resolved (terminal)
+    uint32_t attempt{0};         // posting attempt ordinal
+    uint32_t defer_count{0};     // capacity-pressure deferrals
+    uint64_t remote_segment_id{LOCAL_SEGMENT_ID};
+    int remote_device_id{-1};
+    int local_topology_id{-1};
+};
+
+// Observability-only task timing snapshot. Task-level stamps are filled from
+// the runtime TaskInfo; slice-level data comes from the transport.
+struct TentTaskTiming {
+    uint64_t start_ns{0};       // request submit
+    uint64_t dispatch_ns{0};    // initial dispatch (left admission queue)
+    uint64_t first_post_ns{0};  // first slice posted
+    uint64_t terminal_ns{0};    // task reached a terminal state
+    std::vector<TentSliceTiming> slices;
 };
 
 struct Request {
@@ -137,9 +201,12 @@ struct Request {
                  // name transport.
     // Optional SLO deadline as an absolute steady_clock timestamp in
     // nanoseconds. 0 = no deadline (default), behaves exactly as today.
-    // When set, the engine emits an observability-only feasibility metric
-    // (MLU = actual transfer time / available window) on completion; it does
-    // not yet drive any admission or scheduling decision. See RFC #2519.
+    // When set, the engine records the feasibility metric (MLU = actual
+    // transfer time / available window) on completion, and -- each opt-in --
+    // the admission queue orders, promotes and may cancel the request by it
+    // (runtime_queue/*) and the RDMA workers order posts by it
+    // (transports/rdma/deadline_bw_arbitration). See RFC #2519, RFC #2792
+    // and docs/source/design/tent/deadline-scheduling.md.
     uint64_t deadline_ns = 0;
     IntentType intent_type = IntentType::INTENT_UNSPEC;
 };
@@ -154,11 +221,35 @@ enum TransferStatusEnum {
     FAILED
 };
 
+// Rank for aggregating batch status. Unknown values rank with FAILED so
+// getBatchStatus never throws from unordered_map::at during teardown.
+inline int transferStatusSeverity(TransferStatusEnum s) {
+    switch (s) {
+        case INITIAL:
+        case PENDING:
+        case COMPLETED:
+            return 0;
+        case INVALID:
+            return 1;
+        case CANCELED:
+            return 2;
+        case TIMEOUT:
+            return 3;
+        case FAILED:
+            return 4;
+        default:
+            return 4;
+    }
+}
+
 struct TransferStatus {
     TransferStatusEnum s;
     size_t transferred_bytes;
 };
 
+// One RDMA NIC's load snapshot. Only NICs currently able to carry traffic
+// are reported: a NIC whose context failed to construct or whose port is
+// down is omitted rather than listed with a meaningless bandwidth.
 struct NicLoadStats {
     std::string device_name;
     uint64_t inflight_bytes{0};

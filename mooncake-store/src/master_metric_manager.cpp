@@ -1,14 +1,20 @@
 #include "master_metric_manager.h"
 
+#include <algorithm>
+#include <array>
 #include <glog/logging.h>
 #include <iomanip>  // For std::fixed, std::setprecision
 #include <limits>   // For std::numeric_limits
 #include <sstream>  // For string building during serialization
 #include <vector>   // Required by histogram serialization
 #include <cmath>
+#include <stdexcept>
 #include <optional>
 
-#include "utils.h"
+#include "common/byte_size.h"
+#include "segment.h"
+#include "version.h"
+#include "weight_metadata_store.h"
 #include "io_pattern/runtime.h"
 
 namespace mooncake {
@@ -51,6 +57,15 @@ MasterMetricManager::MasterMetricManager()
           "Total bytes currently allocated for file storage in 3fs/nfs"),
       file_total_capacity_("master_total_file_capacity_bytes",
                            "Total capacity for file storage in 3fs/nfs"),
+      dfs_allocated_size_("master_dfs_allocated_bytes",
+                          "Total bytes currently allocated by the DFS "
+                          "allocator (shard/bucket mode)"),
+      dfs_total_capacity_("master_dfs_total_capacity_bytes",
+                          "Total capacity of the DFS allocator "
+                          "(shard/bucket mode)"),
+      dfs_file_count_("master_dfs_file_count",
+                      "Number of DFS backing files (shard files in shard "
+                      "mode, bucket files in bucket mode)"),
       key_count_("master_key_count",
                  "Total number of keys managed by the master"),
       soft_pin_key_count_(
@@ -60,15 +75,58 @@ MasterMetricManager::MasterMetricManager()
       value_size_distribution_(
           "master_value_size_bytes", "Distribution of object value sizes",
           {4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864}),
+      key_count_by_group_(
+          "master_key_count_by_group",
+          "Total number of keys managed by the master, by configured key group",
+          {"group"}),
+      value_bytes_by_group_(
+          "master_value_bytes_by_group",
+          "Total logical value bytes of the keys managed by the master, by "
+          "configured key group; counted once per key regardless of replicas",
+          {"group"}),
       // Initialize cluster metrics
       active_clients_("master_active_clients",
                       "Total number of active clients"),
+      client_liveness_active_clients_(
+          "master_client_liveness_active_clients",
+          "Store Client liveness records currently Active"),
+      client_liveness_suspected_clients_(
+          "master_client_liveness_suspected_clients",
+          "Store Client liveness records currently Suspected"),
+      client_liveness_offline_clients_(
+          "master_client_liveness_offline_clients",
+          "Store Client liveness records currently Offline"),
+      client_liveness_suspected_transitions_(
+          "master_client_liveness_suspected_transitions_total",
+          "Store Client Active to Suspected transitions"),
+      client_liveness_recoveries_(
+          "master_client_liveness_recoveries_total",
+          "Store Client Suspected to Active recoveries"),
+      client_liveness_offline_transitions_(
+          "master_client_liveness_offline_transitions_total",
+          "Store Client Suspected to Offline transitions"),
+      pending_client_offboarding_jobs_metric_(
+          "master_client_offboarding_queue_depth",
+          "Queued or running Store Client offboarding jobs"),
+      client_offboarding_duration_ms_(
+          "master_client_offboarding_duration_ms",
+          "Asynchronous Store Client offboarding duration in milliseconds",
+          {1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000}),
+      client_offboarding_retries_("master_client_offboarding_retries_total",
+                                  "Retried Store Client offboarding attempts"),
+      client_offboarding_alerts_(
+          "master_client_offboarding_alerts_total",
+          "Offboarding retries at or above the operator alert threshold"),
 
       // Initialize Request Counters
       put_start_requests_("master_put_start_requests_total",
                           "Total number of PutStart requests received"),
       put_start_failures_("master_put_start_failures_total",
                           "Total number of failed PutStart requests"),
+      put_start_object_already_exists_(
+          "master_put_start_object_already_exists_total",
+          "Total PutStart requests returning "
+          "OBJECT_ALREADY_EXISTS"),
       put_start_alloc_failures_(
           "master_put_start_alloc_failures_total",
           "Total number of PutStart failures caused by replica allocation "
@@ -237,6 +295,9 @@ MasterMetricManager::MasterMetricManager()
       batch_put_start_failures_(
           "master_batch_put_start_failures_total",
           "Total number of failed BatchPutStart requests"),
+      batch_put_start_object_already_exists_(
+          "master_batch_put_start_object_already_exists_total",
+          "Total BatchPutStart response items with OBJECT_ALREADY_EXISTS"),
       batch_put_start_partial_successes_(
           "master_batch_put_start_partial_successes_total",
           "Total number of partially successful BatchPutStart requests"),
@@ -392,6 +453,11 @@ MasterMetricManager::MasterMetricManager()
           "master_promotion_failed_total",
           "Total promotion tasks aborted by holder via "
           "NotifyPromotionFailure (holder reported a downstream failure)"),
+      promotion_execution_gave_up_(
+          "master_promotion_execution_gave_up_total",
+          "Total promotion admission chains permanently abandoned after "
+          "kMaxPromotionExecutionFailures consecutive execution failures "
+          "(self-sustaining cycle stopped; reads can still re-admit)"),
       promotion_cancelled_(
           "master_promotion_cancelled_total",
           "Total promotion tasks removed because the prerequisite went "
@@ -439,17 +505,26 @@ MasterMetricManager::MasterMetricManager()
       tenant_evict_bytes_total_(
           "mooncake_tenant_evict_bytes_total",
           "Total bytes evicted by tenant-scoped quota eviction", {"tenant_id"}),
-
-      // Snapshot Metrics
-      snapshot_duration_ms_(
-          "master_snapshot_duration_ms",
-          "Distribution of snapshot operation durations in milliseconds",
-          {0, 500, 1000, 5000, 10000, 30000, 60000, 120000, 180000, 240000,
-           300000}),
-      snapshot_success_("master_snapshot_success",
-                        "Total number of successful snapshot operations"),
-      snapshot_fail_("master_snapshot_fail",
-                     "Total number of failed snapshot operations"),
+      standby_restore_rejected_objects_total_(
+          "mooncake_ha_standby_restore_rejected_objects_total",
+          "Standby-restore objects skipped by validation reason", {"reason"}),
+      offload_enqueued_total_(
+          "master_offload_enqueued_total",
+          "SSD offload tasks successfully enqueued (per store worker)",
+          {"client_id"}),
+      offload_completed_total_(
+          "master_offload_completed_total",
+          "SSD offload tasks completed (worker reported OK)", {"client_id"}),
+      offload_failed_total_("master_offload_failed_total",
+                            "SSD offload tasks failed (worker reported NACK)",
+                            {"client_id"}),
+      offload_cancelled_total_(
+          "master_offload_cancelled_total",
+          "SSD offload tasks cancelled (preempted before write)",
+          {"client_id"}),
+      offload_enqueue_rejected_total_(
+          "master_offload_enqueue_rejected_total",
+          "SSD offload tasks rejected at enqueue (queue full)", {"client_id"}),
 
       // Initialize CopyStart, CopyEnd, CopyRevoke, MoveStart, MoveEnd,
       // MoveRevoke Counters
@@ -509,9 +584,34 @@ MasterMetricManager::MasterMetricManager()
           "Total number of MarkTaskToComplete requests received"),
       mark_task_to_complete_failures_(
           "master_update_task_failures_total",
-          "Total number of failed MarkTaskToComplete requests") {
+          "Total number of failed MarkTaskToComplete requests"),
+      weight_revisions_by_availability_(
+          "master_weight_revisions",
+          "Current managed weight revisions by availability", {"availability"}),
+      weight_revisions_by_residency_(
+          "master_weight_revision_residency",
+          "Current managed weight revisions by residency", {"residency"}),
+      weight_active_leases_("master_weight_active_leases",
+                            "Current unexpired managed weight revision leases"),
+      weight_pending_operations_(
+          "master_weight_pending_operations",
+          "Current unfinished managed weight residency operations"),
+      weight_oldest_operation_age_ms_(
+          "master_weight_oldest_operation_age_ms",
+          "Age in milliseconds of the oldest unfinished weight operation"),
+      weight_reconciliation_failures_(
+          "master_weight_reconciliation_failures_total",
+          "Total managed weight reconciliation failures"),
+      build_info_("mooncake_build_info",
+                  "Build version of the running master; the value is always 1 "
+                  "and the version strings are carried by the labels",
+                  {{"version", GetMooncakeStoreVersion()},
+                   {"display_version", MOONCAKE_DISPLAY_VERSION}}) {
     // Update all metrics once to ensure zero values are serialized
     update_metrics_for_zero_output();
+    // Info-style metric: emit a single series for the build this binary was
+    // compiled from. Set once here because the value never changes at runtime.
+    build_info_.update(1);
 }
 
 // --- Metric Interface Methods ---
@@ -522,20 +622,37 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     mem_total_capacity_.update(0);
     file_allocated_size_.update(0);
     file_total_capacity_.update(0);
+    dfs_allocated_size_.update(0);
+    dfs_total_capacity_.update(0);
+    dfs_file_count_.update(0);
     key_count_.update(0);
     soft_pin_key_count_.update(0);
     active_clients_.update(0);
+    client_liveness_active_clients_.update(0);
+    client_liveness_suspected_clients_.update(0);
+    client_liveness_offline_clients_.update(0);
+    pending_client_offboarding_jobs_metric_.update(0);
     mem_cache_nums_.update(0);
     file_cache_nums_.update(0);
     put_start_discarded_staging_size_.update(0);
     promotion_in_flight_metric_.update(0);
+    weight_active_leases_.update(0);
+    weight_pending_operations_.update(0);
+    weight_oldest_operation_age_ms_.update(0);
+    weight_reconciliation_failures_.inc(0);
 
     // Update Counters (use inc(0) to mark as changed)
     promotion_admitted_.inc(0);
+    client_liveness_suspected_transitions_.inc(0);
+    client_liveness_recoveries_.inc(0);
+    client_liveness_offline_transitions_.inc(0);
+    client_offboarding_retries_.inc(0);
+    client_offboarding_alerts_.inc(0);
     promotion_completed_.inc(0);
     promotion_completed_bytes_.inc(0);
     promotion_expired_.inc(0);
     promotion_failed_.inc(0);
+    promotion_execution_gave_up_.inc(0);
     promotion_cancelled_.inc(0);
     promotion_rejected_frequency_.inc(0);
     promotion_rejected_watermark_.inc(0);
@@ -548,6 +665,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     promotion_candidate_dropped_limit_.inc(0);
     put_start_requests_.inc(0);
     put_start_failures_.inc(0);
+    put_start_object_already_exists_.inc(0);
     put_start_alloc_failures_.inc(0);
     put_start_partial_allocations_.inc(0);
     put_end_requests_.inc(0);
@@ -625,6 +743,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     batch_get_replica_list_failed_items_.inc(0);
     batch_put_start_requests_.inc(0);
     batch_put_start_failures_.inc(0);
+    batch_put_start_object_already_exists_.inc(0);
     batch_put_start_partial_successes_.inc(0);
     batch_put_start_items_.inc(0);
     batch_put_start_failed_items_.inc(0);
@@ -669,6 +788,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
 
     // Update Histogram (use observe(0) to mark as changed)
     value_size_distribution_.observe(0);
+    client_offboarding_duration_ms_.observe(0);
     nof_heartbeat_probe_latency_ms_.observe(0);
 
     // Note: dynamic_gauge_1t (mem_allocated_size_per_segment_ and
@@ -704,6 +824,7 @@ void MasterMetricManager::dec_total_mem_capacity(const std::string& segment,
                                                  int64_t val) {
     mem_total_capacity_.dec(val);
     if (!segment.empty()) mem_total_capacity_per_segment_.dec({segment}, val);
+    remove_segment_metrics(segment);
 }
 
 void MasterMetricManager::reset_total_mem_capacity() {
@@ -716,15 +837,6 @@ int64_t MasterMetricManager::get_allocated_mem_size() {
 
 int64_t MasterMetricManager::get_total_mem_capacity() {
     return mem_total_capacity_.value();
-}
-
-double MasterMetricManager::get_global_mem_used_ratio(void) {
-    double allocated = mem_allocated_size_.value();
-    double capacity = mem_total_capacity_.value();
-    if (capacity == 0) {
-        return 0.0;
-    }
-    return allocated / capacity;
 }
 
 int64_t MasterMetricManager::get_segment_allocated_mem_size(
@@ -747,14 +859,14 @@ int64_t MasterMetricManager::get_segment_total_mem_capacity(
     return mem_total_capacity_per_segment_.value({segment});
 }
 
-double MasterMetricManager::get_segment_mem_used_ratio(
-    const std::string& segment) {
-    double allocated = get_segment_allocated_mem_size(segment);
-    double capacity = get_segment_total_mem_capacity(segment);
-    if (capacity == 0) {
-        return 0.0;
+void MasterMetricManager::remove_segment_metrics(const std::string& segment) {
+    if (segment.empty() ||
+        mem_allocated_size_per_segment_.value({segment}) != 0 ||
+        mem_total_capacity_per_segment_.value({segment}) != 0) {
+        return;
     }
-    return allocated / capacity;
+    mem_allocated_size_per_segment_.remove_label_value({{"segment", segment}});
+    mem_total_capacity_per_segment_.remove_label_value({{"segment", segment}});
 }
 
 // NoF segment Metrics
@@ -798,13 +910,49 @@ int64_t MasterMetricManager::get_total_nof_capacity() {
     return nof_total_capacity_.value();
 }
 
-double MasterMetricManager::get_global_nof_used_ratio(void) {
-    double allocated = nof_allocated_size_.value();
-    double capacity = nof_total_capacity_.value();
-    if (capacity == 0) {
-        return 0.0;
-    }
-    return allocated / capacity;
+void MasterMetricManager::project_storage_usage(
+    const TieredStorageUsageSnapshot& snapshot) {
+    std::lock_guard<std::mutex> lock(storage_projection_mutex_);
+
+    auto project_tier = [](const StorageUsageSnapshot& tier,
+                           ylt::metric::gauge_t& allocated,
+                           ylt::metric::gauge_t& capacity,
+                           ylt::metric::dynamic_gauge_1t& allocated_by_segment,
+                           ylt::metric::dynamic_gauge_1t& capacity_by_segment,
+                           std::set<std::string>& projected_segments) {
+        allocated.update(static_cast<int64_t>(tier.used_bytes));
+        capacity.update(static_cast<int64_t>(tier.capacity_bytes));
+
+        std::set<std::string> current_segments;
+        for (const auto& [segment_name, usage] : tier.segments) {
+            current_segments.insert(segment_name);
+            allocated_by_segment.update({segment_name},
+                                        static_cast<int64_t>(usage.used_bytes));
+            capacity_by_segment.update(
+                {segment_name}, static_cast<int64_t>(usage.capacity_bytes));
+        }
+        for (const auto& segment_name : projected_segments) {
+            if (!current_segments.contains(segment_name)) {
+                allocated_by_segment.remove_label_value(
+                    {{"segment", segment_name}});
+                capacity_by_segment.remove_label_value(
+                    {{"segment", segment_name}});
+            }
+        }
+        projected_segments = std::move(current_segments);
+    };
+
+    project_tier(snapshot.memory, mem_allocated_size_, mem_total_capacity_,
+                 mem_allocated_size_per_segment_,
+                 mem_total_capacity_per_segment_, projected_mem_segments_);
+    project_tier(snapshot.nof, nof_allocated_size_, nof_total_capacity_,
+                 nof_allocated_size_per_segment_,
+                 nof_total_capacity_per_segment_, projected_nof_segments_);
+
+    dfs_allocated_size_.update(static_cast<int64_t>(snapshot.dfs.used_bytes));
+    dfs_total_capacity_.update(
+        static_cast<int64_t>(snapshot.dfs.capacity_bytes));
+    dfs_file_count_.update(static_cast<int64_t>(snapshot.dfs.file_count));
 }
 
 int64_t MasterMetricManager::get_segment_allocated_nof_size(
@@ -817,14 +965,10 @@ int64_t MasterMetricManager::get_segment_total_nof_capacity(
     return nof_total_capacity_per_segment_.value({segment});
 }
 
-double MasterMetricManager::get_segment_nof_used_ratio(
+void MasterMetricManager::remove_nof_segment_metrics(
     const std::string& segment) {
-    double allocated = get_segment_allocated_nof_size(segment);
-    double capacity = get_segment_total_nof_capacity(segment);
-    if (capacity == 0) {
-        return 0.0;
-    }
-    return allocated / capacity;
+    nof_allocated_size_per_segment_.remove_label_value({{"segment", segment}});
+    nof_total_capacity_per_segment_.remove_label_value({{"segment", segment}});
 }
 
 // File Storage Metrics
@@ -873,6 +1017,18 @@ double MasterMetricManager::get_global_file_used_ratio(void) {
     return allocated / capacity;
 }
 
+int64_t MasterMetricManager::get_dfs_allocated_bytes() {
+    return dfs_allocated_size_.value();
+}
+
+int64_t MasterMetricManager::get_dfs_total_capacity() {
+    return dfs_total_capacity_.value();
+}
+
+int64_t MasterMetricManager::get_dfs_file_count() {
+    return dfs_file_count_.value();
+}
+
 // Key/Value Metrics
 void MasterMetricManager::inc_key_count(int64_t val) { key_count_.inc(val); }
 void MasterMetricManager::dec_key_count(int64_t val) { key_count_.dec(val); }
@@ -890,6 +1046,103 @@ void MasterMetricManager::observe_value_size(int64_t size) {
 
 int64_t MasterMetricManager::get_key_count() { return key_count_.value(); }
 
+void MasterMetricManager::configure_key_groups(const std::string& spec) {
+    std::vector<KeyGroupRule> rules;
+    std::vector<std::string> names;
+    std::stringstream ss(spec);
+    std::string rule;
+    while (std::getline(ss, rule, ',')) {
+        const size_t first = rule.find(':');
+        const size_t second = rule.find(':', first + 1);
+        const std::string group = rule.substr(0, first);
+        const std::string match =
+            second == std::string::npos
+                ? ""
+                : rule.substr(first + 1, second - first - 1);
+        KeyGroupRule parsed;
+        if (match == "prefix") {
+            parsed.match = KeyGroupRule::Match::kPrefix;
+        } else if (match == "suffix") {
+            parsed.match = KeyGroupRule::Match::kSuffix;
+        } else if (match == "contains") {
+            parsed.match = KeyGroupRule::Match::kContains;
+        } else {
+            throw std::invalid_argument("invalid metrics_key_groups rule: " +
+                                        rule);
+        }
+        parsed.pattern = rule.substr(second + 1);
+        if (group.empty() || group == "other" || parsed.pattern.empty()) {
+            throw std::invalid_argument("invalid metrics_key_groups rule: " +
+                                        rule);
+        }
+        auto it = std::find(names.begin(), names.end(), group);
+        if (it == names.end()) {
+            if (names.size() == kMaxKeyGroups) {
+                throw std::invalid_argument("too many metrics_key_groups");
+            }
+            it = names.insert(names.end(), group);
+        }
+        parsed.group = static_cast<uint8_t>(it - names.begin());
+        rules.push_back(std::move(parsed));
+    }
+    if (!rules.empty()) {
+        names.push_back("other");
+    }
+
+    for (const auto& name : key_group_names_) {
+        key_count_by_group_.remove_label_value({{"group", name}});
+        value_bytes_by_group_.remove_label_value({{"group", name}});
+    }
+    key_group_rules_ = std::move(rules);
+    key_group_names_ = std::move(names);
+    for (const auto& name : key_group_names_) {
+        key_count_by_group_.update({name}, 0);
+        value_bytes_by_group_.update({name}, 0);
+    }
+}
+
+uint8_t MasterMetricManager::classify_key_group(std::string_view key) const {
+    if (key_group_names_.empty()) {
+        return 0xFF;
+    }
+    for (const auto& rule : key_group_rules_) {
+        bool matched = false;
+        switch (rule.match) {
+            case KeyGroupRule::Match::kPrefix:
+                matched = key.substr(0, rule.pattern.size()) == rule.pattern;
+                break;
+            case KeyGroupRule::Match::kSuffix:
+                matched = key.size() >= rule.pattern.size() &&
+                          key.substr(key.size() - rule.pattern.size()) ==
+                              rule.pattern;
+                break;
+            case KeyGroupRule::Match::kContains:
+                matched = key.find(rule.pattern) != std::string_view::npos;
+                break;
+        }
+        if (matched) {
+            return rule.group;
+        }
+    }
+    return static_cast<uint8_t>(key_group_names_.size() - 1);
+}
+
+void MasterMetricManager::inc_key_group(uint8_t group, int64_t value_bytes) {
+    if (group >= key_group_names_.size()) {
+        return;
+    }
+    key_count_by_group_.inc({key_group_names_[group]}, 1);
+    value_bytes_by_group_.inc({key_group_names_[group]}, value_bytes);
+}
+
+void MasterMetricManager::dec_key_group(uint8_t group, int64_t value_bytes) {
+    if (group >= key_group_names_.size()) {
+        return;
+    }
+    key_count_by_group_.dec({key_group_names_[group]}, 1);
+    value_bytes_by_group_.dec({key_group_names_[group]}, value_bytes);
+}
+
 int64_t MasterMetricManager::get_soft_pin_key_count() {
     return soft_pin_key_count_.value();
 }
@@ -905,6 +1158,79 @@ void MasterMetricManager::dec_active_clients(int64_t val) {
 
 int64_t MasterMetricManager::get_active_clients() {
     return active_clients_.value();
+}
+
+void MasterMetricManager::client_liveness_record_created() {
+    client_liveness_active_clients_.inc(1);
+}
+
+void MasterMetricManager::client_liveness_became_suspected() {
+    client_liveness_active_clients_.dec(1);
+    client_liveness_suspected_clients_.inc(1);
+    client_liveness_suspected_transitions_.inc(1);
+}
+
+void MasterMetricManager::client_liveness_recovered() {
+    client_liveness_suspected_clients_.dec(1);
+    client_liveness_active_clients_.inc(1);
+    client_liveness_recoveries_.inc(1);
+}
+
+void MasterMetricManager::client_liveness_became_offline() {
+    client_liveness_suspected_clients_.dec(1);
+    client_liveness_offline_clients_.inc(1);
+    client_liveness_offline_transitions_.inc(1);
+}
+
+void MasterMetricManager::on_client_liveness_record_removed(
+    ClientLivenessState state) {
+    switch (state) {
+        case ClientLivenessState::ACTIVE:
+            client_liveness_active_clients_.dec(1);
+            break;
+        case ClientLivenessState::SUSPECTED:
+            client_liveness_suspected_clients_.dec(1);
+            break;
+        case ClientLivenessState::OFFLINE:
+            client_liveness_offline_clients_.dec(1);
+            break;
+    }
+}
+
+void MasterMetricManager::reset_client_liveness_metrics(
+    int64_t active_records) {
+    client_liveness_active_clients_.dec(
+        client_liveness_active_clients_.value());
+    client_liveness_suspected_clients_.dec(
+        client_liveness_suspected_clients_.value());
+    client_liveness_offline_clients_.dec(
+        client_liveness_offline_clients_.value());
+    pending_client_offboarding_jobs_metric_.dec(
+        pending_client_offboarding_jobs_metric_.value());
+    if (active_records > 0) {
+        client_liveness_active_clients_.inc(active_records);
+    }
+}
+
+void MasterMetricManager::inc_client_offboarding_queue_depth(int64_t jobs) {
+    pending_client_offboarding_jobs_metric_.inc(jobs);
+}
+
+void MasterMetricManager::dec_client_offboarding_queue_depth(int64_t jobs) {
+    pending_client_offboarding_jobs_metric_.dec(jobs);
+}
+
+void MasterMetricManager::inc_client_offboarding_retry() {
+    client_offboarding_retries_.inc(1);
+}
+
+void MasterMetricManager::inc_client_offboarding_alert() {
+    client_offboarding_alerts_.inc(1);
+}
+
+void MasterMetricManager::observe_client_offboarding_duration_ms(
+    int64_t duration_ms) {
+    client_offboarding_duration_ms_.observe(duration_ms);
 }
 
 // Store-observed cache reuse metrics
@@ -964,6 +1290,9 @@ void MasterMetricManager::inc_exist_key_failures(int64_t val) {
 }
 void MasterMetricManager::inc_put_start_requests(int64_t val) {
     put_start_requests_.inc(val);
+}
+void MasterMetricManager::inc_put_start_object_already_exists(int64_t val) {
+    put_start_object_already_exists_.inc(val);
 }
 void MasterMetricManager::inc_put_start_failures(int64_t val) {
     put_start_failures_.inc(val);
@@ -1144,6 +1473,10 @@ void MasterMetricManager::inc_batch_put_start_failures(int64_t failed_items) {
     batch_put_start_failures_.inc(1);
     batch_put_start_failed_items_.inc(failed_items);
 }
+void MasterMetricManager::inc_batch_put_start_object_already_exists(
+    int64_t items) {
+    batch_put_start_object_already_exists_.inc(items);
+}
 void MasterMetricManager::inc_batch_put_start_partial_success(
     int64_t failed_items) {
     batch_put_start_partial_successes_.inc(1);
@@ -1211,6 +1544,9 @@ void MasterMetricManager::inc_promotion_expired(int64_t val) {
 void MasterMetricManager::inc_promotion_failed(int64_t val) {
     promotion_failed_.inc(val);
 }
+void MasterMetricManager::inc_promotion_execution_gave_up(int64_t val) {
+    promotion_execution_gave_up_.inc(val);
+}
 void MasterMetricManager::inc_promotion_cancelled(int64_t val) {
     promotion_cancelled_.inc(val);
 }
@@ -1251,23 +1587,48 @@ void MasterMetricManager::inc_tenant_quota_reject(const std::string& tenant_id,
     tenant_quota_reject_total_.inc({tenant_id, reason}, val);
 }
 
+void MasterMetricManager::inc_standby_restore_rejected_objects(
+    const std::string& reason, int64_t val) {
+    standby_restore_rejected_objects_total_.inc({reason}, val);
+}
+
 void MasterMetricManager::inc_tenant_evict_bytes(const std::string& tenant_id,
                                                  int64_t bytes) {
     tenant_evict_bytes_total_.inc({tenant_id}, bytes);
 }
 
-void MasterMetricManager::set_snapshot_duration_ms(int64_t size) {
-    snapshot_duration_ms_.observe(size);
+void MasterMetricManager::inc_offload_enqueued(const std::string& client_id,
+                                               int64_t val) {
+    offload_enqueued_total_.inc({client_id}, val);
 }
 
-void MasterMetricManager::inc_snapshot_success() { snapshot_success_.inc(); }
+void MasterMetricManager::inc_offload_completed(const std::string& client_id,
+                                                int64_t val) {
+    offload_completed_total_.inc({client_id}, val);
+}
 
-void MasterMetricManager::inc_snapshot_fail() { snapshot_fail_.inc(); }
+void MasterMetricManager::inc_offload_failed(const std::string& client_id,
+                                             int64_t val) {
+    offload_failed_total_.inc({client_id}, val);
+}
+
+void MasterMetricManager::inc_offload_cancelled(const std::string& client_id,
+                                                int64_t val) {
+    offload_cancelled_total_.inc({client_id}, val);
+}
+
+void MasterMetricManager::inc_offload_enqueue_rejected(
+    const std::string& client_id, int64_t val) {
+    offload_enqueue_rejected_total_.inc({client_id}, val);
+}
 
 int64_t MasterMetricManager::get_put_start_requests() {
     return put_start_requests_.value();
 }
 
+int64_t MasterMetricManager::get_put_start_object_already_exists() {
+    return put_start_object_already_exists_.value();
+}
 int64_t MasterMetricManager::get_put_start_failures() {
     return put_start_failures_.value();
 }
@@ -1462,6 +1823,10 @@ int64_t MasterMetricManager::get_batch_put_start_requests() {
 
 int64_t MasterMetricManager::get_batch_put_start_failures() {
     return batch_put_start_failures_.value();
+}
+
+int64_t MasterMetricManager::get_batch_put_start_object_already_exists() {
+    return batch_put_start_object_already_exists_.value();
 }
 
 int64_t MasterMetricManager::get_batch_put_start_partial_successes() {
@@ -1698,6 +2063,9 @@ int64_t MasterMetricManager::get_promotion_expired() {
 int64_t MasterMetricManager::get_promotion_failed() {
     return promotion_failed_.value();
 }
+int64_t MasterMetricManager::get_promotion_execution_gave_up() {
+    return promotion_execution_gave_up_.value();
+}
 int64_t MasterMetricManager::get_promotion_cancelled() {
     return promotion_cancelled_.value();
 }
@@ -1882,6 +2250,95 @@ int64_t MasterMetricManager::get_update_task_failures() {
     return mark_task_to_complete_failures_.value();
 }
 
+void MasterMetricManager::project_weight_metadata(
+    const WeightMetadataSnapshot& snapshot, uint64_t now_ms) {
+    static constexpr std::array availability_labels{
+        std::pair{WeightAvailabilityState::IMPORTING, "importing"},
+        std::pair{WeightAvailabilityState::READY, "ready"},
+        std::pair{WeightAvailabilityState::DEGRADED, "degraded"},
+        std::pair{WeightAvailabilityState::DELETING, "deleting"},
+        std::pair{WeightAvailabilityState::DELETED, "deleted"},
+    };
+    static constexpr std::array residency_labels{
+        std::pair{WeightResidencyState::UNKNOWN, "unknown"},
+        std::pair{WeightResidencyState::HOT, "hot"},
+        std::pair{WeightResidencyState::COLD, "cold"},
+        std::pair{WeightResidencyState::MIXED, "mixed"},
+        std::pair{WeightResidencyState::ABSENT, "absent"},
+    };
+
+    for (const auto& [state, label] : availability_labels) {
+        const auto count =
+            std::count_if(snapshot.metadata.begin(), snapshot.metadata.end(),
+                          [state](const auto& metadata) {
+                              return metadata.availability == state;
+                          });
+        weight_revisions_by_availability_.update({label},
+                                                 static_cast<int64_t>(count));
+    }
+    for (const auto& [state, label] : residency_labels) {
+        const auto count =
+            std::count_if(snapshot.metadata.begin(), snapshot.metadata.end(),
+                          [state](const auto& metadata) {
+                              return metadata.residency == state;
+                          });
+        weight_revisions_by_residency_.update({label},
+                                              static_cast<int64_t>(count));
+    }
+
+    const auto active_leases = std::count_if(
+        snapshot.leases.begin(), snapshot.leases.end(),
+        [now_ms](const auto& lease) { return lease.expires_at_ms > now_ms; });
+    weight_active_leases_.update(static_cast<int64_t>(active_leases));
+
+    int64_t pending_operations = 0;
+    uint64_t oldest_age_ms = 0;
+    for (const auto& operation : snapshot.operations) {
+        if (operation.message == "completed") {
+            continue;
+        }
+        ++pending_operations;
+        if (now_ms >= operation.started_at_ms) {
+            oldest_age_ms =
+                std::max(oldest_age_ms, now_ms - operation.started_at_ms);
+        }
+    }
+    weight_pending_operations_.update(pending_operations);
+    weight_oldest_operation_age_ms_.update(static_cast<int64_t>(
+        std::min(oldest_age_ms,
+                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
+}
+
+void MasterMetricManager::inc_weight_reconciliation_failures(int64_t val) {
+    weight_reconciliation_failures_.inc(val);
+}
+
+int64_t MasterMetricManager::get_weight_revision_count(
+    const std::string& availability) {
+    return weight_revisions_by_availability_.value({availability});
+}
+
+int64_t MasterMetricManager::get_weight_residency_count(
+    const std::string& residency) {
+    return weight_revisions_by_residency_.value({residency});
+}
+
+int64_t MasterMetricManager::get_weight_active_leases() {
+    return weight_active_leases_.value();
+}
+
+int64_t MasterMetricManager::get_weight_pending_operations() {
+    return weight_pending_operations_.value();
+}
+
+int64_t MasterMetricManager::get_weight_oldest_operation_age_ms() {
+    return weight_oldest_operation_age_ms_.value();
+}
+
+int64_t MasterMetricManager::get_weight_reconciliation_failures() {
+    return weight_reconciliation_failures_.value();
+}
+
 void MasterMetricManager::set_io_pattern_runtime(
     std::weak_ptr<io_pattern::IoPatternRuntime> runtime) {
     std::lock_guard lock(io_pattern_runtime_mutex_);
@@ -1987,6 +2444,11 @@ std::string MasterMetricManager::serialize_metrics() {
         ss << metric_str;
     };
 
+    // The generic lambda above accepts AllocatorMetric because it matches the
+    // serialize(std::string&) shape of every other metric type here.
+    allocator_metric_.Refresh();
+    serialize_metric(allocator_metric_);
+
     // Serialize Gauges
     serialize_metric(mem_allocated_size_);
     serialize_metric(mem_total_capacity_);
@@ -1998,18 +2460,35 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(nof_total_capacity_per_segment_);
     serialize_metric(file_allocated_size_);
     serialize_metric(file_total_capacity_);
+    serialize_metric(dfs_allocated_size_);
+    serialize_metric(dfs_total_capacity_);
+    serialize_metric(dfs_file_count_);
     serialize_metric(key_count_);
+    serialize_metric(key_count_by_group_);
+    serialize_metric(value_bytes_by_group_);
     serialize_metric(soft_pin_key_count_);
     serialize_metric(active_clients_);
+    serialize_metric(client_liveness_active_clients_);
+    serialize_metric(client_liveness_suspected_clients_);
+    serialize_metric(client_liveness_offline_clients_);
+    serialize_metric(pending_client_offboarding_jobs_metric_);
 
     // Serialize Histogram
     serialize_metric(value_size_distribution_);
+    serialize_metric(client_offboarding_duration_ms_);
+
+    serialize_metric(client_liveness_suspected_transitions_);
+    serialize_metric(client_liveness_recoveries_);
+    serialize_metric(client_liveness_offline_transitions_);
+    serialize_metric(client_offboarding_retries_);
+    serialize_metric(client_offboarding_alerts_);
 
     // Serialize Request Counters
     serialize_metric(exist_key_requests_);
     serialize_metric(exist_key_failures_);
     serialize_metric(put_start_requests_);
     serialize_metric(put_start_failures_);
+    serialize_metric(put_start_object_already_exists_);
     serialize_metric(put_start_alloc_failures_);
     serialize_metric(put_start_partial_allocations_);
     serialize_metric(put_end_requests_);
@@ -2099,6 +2578,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(batch_get_replica_list_failed_items_);
     serialize_metric(batch_put_start_requests_);
     serialize_metric(batch_put_start_failures_);
+    serialize_metric(batch_put_start_object_already_exists_);
     serialize_metric(batch_put_start_partial_successes_);
     serialize_metric(batch_put_start_items_);
     serialize_metric(batch_put_start_failed_items_);
@@ -2171,12 +2651,21 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(promotion_candidate_expired_unevaluated_);
     serialize_metric(promotion_candidate_dropped_limit_);
     serialize_metric(tenant_quota_reject_total_);
+    serialize_metric(standby_restore_rejected_objects_total_);
     serialize_metric(tenant_evict_bytes_total_);
 
-    // Serialize Snapshot Metrics
-    serialize_metric(snapshot_duration_ms_);
-    serialize_metric(snapshot_success_);
-    serialize_metric(snapshot_fail_);
+    serialize_metric(offload_enqueued_total_);
+    serialize_metric(offload_completed_total_);
+    serialize_metric(offload_failed_total_);
+    serialize_metric(offload_cancelled_total_);
+    serialize_metric(offload_enqueue_rejected_total_);
+    serialize_metric(weight_revisions_by_availability_);
+    serialize_metric(weight_revisions_by_residency_);
+    serialize_metric(weight_active_leases_);
+    serialize_metric(weight_pending_operations_);
+    serialize_metric(weight_oldest_operation_age_ms_);
+    serialize_metric(weight_reconciliation_failures_);
+    serialize_metric(build_info_);
 
     return ss.str();
 }
@@ -2256,15 +2745,22 @@ void MasterMetricManager::add_stat_to_dict(
 
 // --- Human-Readable Summary ---
 std::string MasterMetricManager::get_summary_string() {
-    return get_summary_string(false);
+    return get_summary_string(false, static_cast<uint32_t>(
+                                         MasterMetricsSection::kAll));
 }
 
 std::string MasterMetricManager::get_summary_string_and_update_snapshot() {
-    return get_summary_string(true);
+    return get_summary_string(true, static_cast<uint32_t>(
+                                        MasterMetricsSection::kAll));
+}
+
+std::string MasterMetricManager::get_summary_string_and_update_snapshot(
+    uint32_t sections) {
+    return get_summary_string(true, sections);
 }
 
 std::string MasterMetricManager::get_summary_string(
-    bool update_summary_snapshot) {
+    bool update_summary_snapshot, uint32_t sections) {
     std::stringstream ss;
 
     // --- Get current values ---
@@ -2274,6 +2770,9 @@ std::string MasterMetricManager::get_summary_string(
     int64_t nof_capacity = nof_total_capacity_.value();
     int64_t file_allocated = file_allocated_size_.value();
     [[maybe_unused]] int64_t file_capacity = file_total_capacity_.value();
+    int64_t dfs_allocated = dfs_allocated_size_.value();
+    int64_t dfs_capacity = dfs_total_capacity_.value();
+    int64_t dfs_files = dfs_file_count_.value();
     int64_t keys = key_count_.value();
     int64_t soft_pin_keys = soft_pin_key_count_.value();
     int64_t active_clients = active_clients_.value();
@@ -2558,260 +3057,317 @@ std::string MasterMetricManager::get_summary_string(
     };
 
     // --- Format the summary string ---
-    ss << "Mem Storage: " << byte_size_to_string(mem_allocated) << " / "
-       << byte_size_to_string(mem_capacity);
-    if (mem_capacity > 0) {
-        ss << " (" << std::fixed << std::setprecision(1)
-           << ((double)mem_allocated / (double)mem_capacity * 100.0) << "%)";
+    // Sections are gated by `sections`. `begin_section` emits the " | "
+    // separator between enabled sections (never a leading or trailing one)
+    // and returns false when the section should be skipped entirely. The
+    // rate-counter snapshot above always advances regardless of these bits.
+    bool first_section = true;
+    auto begin_section = [&](uint32_t flag) {
+        if (!(sections & flag)) {
+            return false;
+        }
+        if (!first_section) {
+            ss << " | ";
+        }
+        first_section = false;
+        return true;
+    };
+
+    if (begin_section(static_cast<uint32_t>(MasterMetricsSection::kOverview))) {
+        ss << "Mem Storage: " << byte_size_to_string(mem_allocated) << " / "
+           << byte_size_to_string(mem_capacity);
+        if (mem_capacity > 0) {
+            ss << " (" << std::fixed << std::setprecision(1)
+               << ((double)mem_allocated / (double)mem_capacity * 100.0)
+               << "%)";
+        }
+        int64_t file_display_capacity = get_total_file_capacity();
+        ss << " | NVMe-oF SSD: " << byte_size_to_string(nof_allocated) << " / "
+           << byte_size_to_string(nof_capacity);
+        if (nof_capacity > 0) {
+            ss << " (" << std::fixed << std::setprecision(1)
+               << ((double)nof_allocated / (double)nof_capacity * 100.0)
+               << "%)";
+        }
+        ss << " | SSD Storage: " << byte_size_to_string(file_allocated) << " / "
+           << byte_size_to_string(file_display_capacity);
+        if (dfs_capacity > 0 || dfs_allocated > 0 || dfs_files > 0) {
+            ss << " | DFS: " << byte_size_to_string(dfs_allocated) << " / "
+               << byte_size_to_string(dfs_capacity);
+            if (dfs_capacity > 0) {
+                ss << " (" << std::fixed << std::setprecision(1)
+                   << ((double)dfs_allocated / (double)dfs_capacity * 100.0)
+                   << "%)";
+            }
+            ss << " files=" << dfs_files;
+        }
+        ss << " | Keys: " << keys << " (soft-pinned: " << soft_pin_keys << ")";
+        ss << " | Clients: " << active_clients;
     }
-    int64_t file_display_capacity = get_total_file_capacity();
-    ss << " | NVMe-oF SSD: " << byte_size_to_string(nof_allocated) << " / "
-       << byte_size_to_string(nof_capacity);
-    if (nof_capacity > 0) {
-        ss << " (" << std::fixed << std::setprecision(1)
-           << ((double)nof_allocated / (double)nof_capacity * 100.0) << "%)";
-    }
-    ss << " | SSD Storage: " << byte_size_to_string(file_allocated) << " / "
-       << byte_size_to_string(file_display_capacity);
-    ss << " | Keys: " << keys << " (soft-pinned: " << soft_pin_keys << ")";
-    ss << " | Clients: " << active_clients;
 
     // Request summary - rate per second of the last window
-    ss << " | Requests (Success/Total per sec): ";
-    ss << "PutStart="
-       << format_rate_pair(delta(&SummaryCounters::put_starts) -
-                               delta(&SummaryCounters::put_start_fails),
-                           delta(&SummaryCounters::put_starts))
-       << ", ";
-    ss << "PutEnd="
-       << format_rate_pair(delta(&SummaryCounters::put_ends) -
-                               delta(&SummaryCounters::put_end_fails),
-                           delta(&SummaryCounters::put_ends))
-       << ", ";
-    ss << "PutRevoke="
-       << format_rate_pair(delta(&SummaryCounters::put_revoke_requests) -
-                               delta(&SummaryCounters::put_revoke_fails),
-                           delta(&SummaryCounters::put_revoke_requests))
-       << ", ";
-    ss << "Get="
-       << format_rate_pair(delta(&SummaryCounters::get_replicas) -
-                               delta(&SummaryCounters::get_replica_fails),
-                           delta(&SummaryCounters::get_replicas))
-       << ", ";
-    ss << "Exist="
-       << format_rate_pair(delta(&SummaryCounters::exist_keys) -
-                               delta(&SummaryCounters::exist_key_fails),
-                           delta(&SummaryCounters::exist_keys))
-       << ", ";
-    ss << "Del="
-       << format_rate_pair(delta(&SummaryCounters::removes) -
-                               delta(&SummaryCounters::remove_fails),
-                           delta(&SummaryCounters::removes))
-       << ", ";
-    ss << "DelAll="
-       << format_rate_pair(delta(&SummaryCounters::remove_all) -
-                               delta(&SummaryCounters::remove_all_fails),
-                           delta(&SummaryCounters::remove_all))
-       << ", ";
-    ss << "Ping="
-       << format_rate_pair(delta(&SummaryCounters::ping) -
-                               delta(&SummaryCounters::ping_fails),
-                           delta(&SummaryCounters::ping))
-       << ", ";
-    ss << "CopyStart="
-       << format_rate_pair(delta(&SummaryCounters::copy_starts) -
-                               delta(&SummaryCounters::copy_start_fails),
-                           delta(&SummaryCounters::copy_starts))
-       << ", ";
-    ss << "CopyEnd="
-       << format_rate_pair(delta(&SummaryCounters::copy_ends) -
-                               delta(&SummaryCounters::copy_end_fails),
-                           delta(&SummaryCounters::copy_ends))
-       << ", ";
-    ss << "CopyRevoke="
-       << format_rate_pair(delta(&SummaryCounters::copy_revokes) -
-                               delta(&SummaryCounters::copy_revoke_fails),
-                           delta(&SummaryCounters::copy_revokes))
-       << ", ";
-    ss << "MoveStart="
-       << format_rate_pair(delta(&SummaryCounters::move_starts) -
-                               delta(&SummaryCounters::move_start_fails),
-                           delta(&SummaryCounters::move_starts))
-       << ", ";
-    ss << "MoveEnd="
-       << format_rate_pair(delta(&SummaryCounters::move_ends) -
-                               delta(&SummaryCounters::move_end_fails),
-                           delta(&SummaryCounters::move_ends))
-       << ", ";
-    ss << "MoveRevoke="
-       << format_rate_pair(delta(&SummaryCounters::move_revokes) -
-                               delta(&SummaryCounters::move_revoke_fails),
-                           delta(&SummaryCounters::move_revokes))
-       << ", ";
-    ss << "EvictDiskReplica="
-       << format_rate_pair(
-              delta(&SummaryCounters::evict_disk_replicas) -
-                  delta(&SummaryCounters::evict_disk_replica_fails),
-              delta(&SummaryCounters::evict_disk_replicas));
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kRequests))) {
+        ss << "Requests (Success/Total per sec): ";
+        ss << "PutStart="
+           << format_rate_pair(delta(&SummaryCounters::put_starts) -
+                                   delta(&SummaryCounters::put_start_fails),
+                               delta(&SummaryCounters::put_starts))
+           << ", ";
+        ss << "PutEnd="
+           << format_rate_pair(delta(&SummaryCounters::put_ends) -
+                                   delta(&SummaryCounters::put_end_fails),
+                               delta(&SummaryCounters::put_ends))
+           << ", ";
+        ss << "PutRevoke="
+           << format_rate_pair(delta(&SummaryCounters::put_revoke_requests) -
+                                   delta(&SummaryCounters::put_revoke_fails),
+                               delta(&SummaryCounters::put_revoke_requests))
+           << ", ";
+        ss << "Get="
+           << format_rate_pair(delta(&SummaryCounters::get_replicas) -
+                                   delta(&SummaryCounters::get_replica_fails),
+                               delta(&SummaryCounters::get_replicas))
+           << ", ";
+        ss << "Exist="
+           << format_rate_pair(delta(&SummaryCounters::exist_keys) -
+                                   delta(&SummaryCounters::exist_key_fails),
+                               delta(&SummaryCounters::exist_keys))
+           << ", ";
+        ss << "Del="
+           << format_rate_pair(delta(&SummaryCounters::removes) -
+                                   delta(&SummaryCounters::remove_fails),
+                               delta(&SummaryCounters::removes))
+           << ", ";
+        ss << "DelAll="
+           << format_rate_pair(delta(&SummaryCounters::remove_all) -
+                                   delta(&SummaryCounters::remove_all_fails),
+                               delta(&SummaryCounters::remove_all))
+           << ", ";
+        ss << "Ping="
+           << format_rate_pair(delta(&SummaryCounters::ping) -
+                                   delta(&SummaryCounters::ping_fails),
+                               delta(&SummaryCounters::ping))
+           << ", ";
+        ss << "CopyStart="
+           << format_rate_pair(delta(&SummaryCounters::copy_starts) -
+                                   delta(&SummaryCounters::copy_start_fails),
+                               delta(&SummaryCounters::copy_starts))
+           << ", ";
+        ss << "CopyEnd="
+           << format_rate_pair(delta(&SummaryCounters::copy_ends) -
+                                   delta(&SummaryCounters::copy_end_fails),
+                               delta(&SummaryCounters::copy_ends))
+           << ", ";
+        ss << "CopyRevoke="
+           << format_rate_pair(delta(&SummaryCounters::copy_revokes) -
+                                   delta(&SummaryCounters::copy_revoke_fails),
+                               delta(&SummaryCounters::copy_revokes))
+           << ", ";
+        ss << "MoveStart="
+           << format_rate_pair(delta(&SummaryCounters::move_starts) -
+                                   delta(&SummaryCounters::move_start_fails),
+                               delta(&SummaryCounters::move_starts))
+           << ", ";
+        ss << "MoveEnd="
+           << format_rate_pair(delta(&SummaryCounters::move_ends) -
+                                   delta(&SummaryCounters::move_end_fails),
+                               delta(&SummaryCounters::move_ends))
+           << ", ";
+        ss << "MoveRevoke="
+           << format_rate_pair(delta(&SummaryCounters::move_revokes) -
+                                   delta(&SummaryCounters::move_revoke_fails),
+                               delta(&SummaryCounters::move_revokes))
+           << ", ";
+        ss << "EvictDiskReplica="
+           << format_rate_pair(
+                  delta(&SummaryCounters::evict_disk_replicas) -
+                      delta(&SummaryCounters::evict_disk_replica_fails),
+                  delta(&SummaryCounters::evict_disk_replicas));
+    }
 
     // Batch request summary
-    ss << " | Batch Requests "
-          "(per sec, Req=Success/PartialSuccess/Total, "
-          "Item=Success/Total): ";
-    ss << "PutStart:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_put_start_requests) -
-                  delta(&SummaryCounters::batch_put_start_fails) -
-                  delta(&SummaryCounters::batch_put_start_partial_successes),
-              delta(&SummaryCounters::batch_put_start_partial_successes),
-              delta(&SummaryCounters::batch_put_start_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_put_start_items) -
-                  delta(&SummaryCounters::batch_put_start_failed_items),
-              delta(&SummaryCounters::batch_put_start_items))
-       << "), ";
-    ss << "PutEnd:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_put_end_requests) -
-                  delta(&SummaryCounters::batch_put_end_fails) -
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kRequests))) {
+        ss << "Batch Requests "
+              "(per sec, Req=Success/PartialSuccess/Total, "
+              "Item=Success/Total): ";
+        ss << "PutStart:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_put_start_requests) -
+                      delta(&SummaryCounters::batch_put_start_fails) -
+                      delta(&SummaryCounters::
+                            batch_put_start_partial_successes),
+                  delta(&SummaryCounters::
+                            batch_put_start_partial_successes),
+                  delta(&SummaryCounters::batch_put_start_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_put_start_items) -
+                      delta(&SummaryCounters::batch_put_start_failed_items),
+                  delta(&SummaryCounters::batch_put_start_items))
+           << "), ";
+        ss << "PutEnd:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_put_end_requests) -
+                      delta(&SummaryCounters::batch_put_end_fails) -
+                      delta(&SummaryCounters::batch_put_end_partial_successes),
                   delta(&SummaryCounters::batch_put_end_partial_successes),
-              delta(&SummaryCounters::batch_put_end_partial_successes),
-              delta(&SummaryCounters::batch_put_end_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_put_end_items) -
-                  delta(&SummaryCounters::batch_put_end_failed_items),
-              delta(&SummaryCounters::batch_put_end_items))
-       << "), ";
-    ss << "PutRevoke:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_put_revoke_requests) -
-                  delta(&SummaryCounters::batch_put_revoke_fails) -
-                  delta(&SummaryCounters::batch_put_revoke_partial_successes),
-              delta(&SummaryCounters::batch_put_revoke_partial_successes),
-              delta(&SummaryCounters::batch_put_revoke_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_put_revoke_items) -
-                  delta(&SummaryCounters::batch_put_revoke_failed_items),
-              delta(&SummaryCounters::batch_put_revoke_items))
-       << "), ";
-    ss << "Get:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_get_replica_list_requests) -
-                  delta(&SummaryCounters::batch_get_replica_list_fails) -
+                  delta(&SummaryCounters::batch_put_end_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_put_end_items) -
+                      delta(&SummaryCounters::batch_put_end_failed_items),
+                  delta(&SummaryCounters::batch_put_end_items))
+           << "), ";
+        ss << "PutRevoke:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_put_revoke_requests) -
+                      delta(&SummaryCounters::batch_put_revoke_fails) -
+                      delta(&SummaryCounters::
+                            batch_put_revoke_partial_successes),
+                  delta(&SummaryCounters::
+                            batch_put_revoke_partial_successes),
+                  delta(&SummaryCounters::batch_put_revoke_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_put_revoke_items) -
+                      delta(&SummaryCounters::batch_put_revoke_failed_items),
+                  delta(&SummaryCounters::batch_put_revoke_items))
+           << "), ";
+        ss << "Get:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_get_replica_list_requests) -
+                      delta(&SummaryCounters::batch_get_replica_list_fails) -
+                      delta(&SummaryCounters::
+                                batch_get_replica_list_partial_successes),
                   delta(&SummaryCounters::
                             batch_get_replica_list_partial_successes),
-              delta(&SummaryCounters::batch_get_replica_list_partial_successes),
-              delta(&SummaryCounters::batch_get_replica_list_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_get_replica_list_items) -
-                  delta(&SummaryCounters::batch_get_replica_list_failed_items),
-              delta(&SummaryCounters::batch_get_replica_list_items))
-       << "), ";
-    ss << "ExistKey:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_exist_key_requests) -
-                  delta(&SummaryCounters::batch_exist_key_fails) -
-                  delta(&SummaryCounters::batch_exist_key_partial_successes),
-              delta(&SummaryCounters::batch_exist_key_partial_successes),
-              delta(&SummaryCounters::batch_exist_key_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_exist_key_items) -
-                  delta(&SummaryCounters::batch_exist_key_failed_items),
-              delta(&SummaryCounters::batch_exist_key_items))
-       << "), ";
-    ss << "QueryIp:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_query_ip_requests) -
-                  delta(&SummaryCounters::batch_query_ip_fails) -
+                  delta(&SummaryCounters::batch_get_replica_list_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_get_replica_list_items) -
+                      delta(&SummaryCounters::
+                                batch_get_replica_list_failed_items),
+                  delta(&SummaryCounters::batch_get_replica_list_items))
+           << "), ";
+        ss << "ExistKey:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_exist_key_requests) -
+                      delta(&SummaryCounters::batch_exist_key_fails) -
+                      delta(&SummaryCounters::
+                            batch_exist_key_partial_successes),
+                  delta(&SummaryCounters::
+                            batch_exist_key_partial_successes),
+                  delta(&SummaryCounters::batch_exist_key_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_exist_key_items) -
+                      delta(&SummaryCounters::batch_exist_key_failed_items),
+                  delta(&SummaryCounters::batch_exist_key_items))
+           << "), ";
+        ss << "QueryIp:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_query_ip_requests) -
+                      delta(&SummaryCounters::batch_query_ip_fails) -
+                      delta(&SummaryCounters::batch_query_ip_partial_successes),
                   delta(&SummaryCounters::batch_query_ip_partial_successes),
-              delta(&SummaryCounters::batch_query_ip_partial_successes),
-              delta(&SummaryCounters::batch_query_ip_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_query_ip_items) -
-                  delta(&SummaryCounters::batch_query_ip_failed_items),
-              delta(&SummaryCounters::batch_query_ip_items))
-       << "), ";
-    ss << "Clear:(Req="
-       << format_rate_triple(
-              delta(&SummaryCounters::batch_replica_clear_requests) -
-                  delta(&SummaryCounters::batch_replica_clear_fails) -
-                  delta(
-                      &SummaryCounters::batch_replica_clear_partial_successes),
-              delta(&SummaryCounters::batch_replica_clear_partial_successes),
-              delta(&SummaryCounters::batch_replica_clear_requests))
-       << ", Item="
-       << format_rate_pair(
-              delta(&SummaryCounters::batch_replica_clear_items) -
-                  delta(&SummaryCounters::batch_replica_clear_failed_items),
-              delta(&SummaryCounters::batch_replica_clear_items))
-       << "), ";
+                  delta(&SummaryCounters::batch_query_ip_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_query_ip_items) -
+                      delta(&SummaryCounters::batch_query_ip_failed_items),
+                  delta(&SummaryCounters::batch_query_ip_items))
+           << "), ";
+        ss << "Clear:(Req="
+           << format_rate_triple(
+                  delta(&SummaryCounters::batch_replica_clear_requests) -
+                      delta(&SummaryCounters::batch_replica_clear_fails) -
+                      delta(
+                          &SummaryCounters::
+                              batch_replica_clear_partial_successes),
+                  delta(&SummaryCounters::
+                            batch_replica_clear_partial_successes),
+                  delta(&SummaryCounters::batch_replica_clear_requests))
+           << ", Item="
+           << format_rate_pair(
+                  delta(&SummaryCounters::batch_replica_clear_items) -
+                      delta(&SummaryCounters::batch_replica_clear_failed_items),
+                  delta(&SummaryCounters::batch_replica_clear_items))
+           << "), ";
 
-    ss << "CreateMoveTask:(Req="
-       << format_rate_pair(delta(&SummaryCounters::create_move_tasks) -
-                               delta(&SummaryCounters::create_move_task_fails),
-                           delta(&SummaryCounters::create_move_tasks))
-       << "), ";
-    ss << "CreateCopyTask:(Req="
-       << format_rate_pair(delta(&SummaryCounters::create_copy_tasks) -
-                               delta(&SummaryCounters::create_copy_task_fails),
-                           delta(&SummaryCounters::create_copy_tasks))
-       << "), ";
-    ss << "QueryTask:(Req="
-       << format_rate_pair(delta(&SummaryCounters::query_tasks) -
-                               delta(&SummaryCounters::query_task_fails),
-                           delta(&SummaryCounters::query_tasks))
-       << "), ";
-    ss << "FetchTasks:(Req="
-       << format_rate_pair(delta(&SummaryCounters::fetch_tasks) -
-                               delta(&SummaryCounters::fetch_task_fails),
-                           delta(&SummaryCounters::fetch_tasks))
-       << "), ";
-    ss << "MarkTaskToComplete:(Req="
-       << format_rate_pair(
-              delta(&SummaryCounters::mark_task_to_complete_requests) -
-                  delta(&SummaryCounters::mark_task_to_complete_fails),
-              delta(&SummaryCounters::mark_task_to_complete_requests))
-       << ")";
+        ss << "CreateMoveTask:(Req="
+           << format_rate_pair(delta(&SummaryCounters::create_move_tasks) -
+                                   delta(&SummaryCounters::
+                                             create_move_task_fails),
+                               delta(&SummaryCounters::create_move_tasks))
+           << "), ";
+        ss << "CreateCopyTask:(Req="
+           << format_rate_pair(delta(&SummaryCounters::create_copy_tasks) -
+                                   delta(&SummaryCounters::
+                                             create_copy_task_fails),
+                               delta(&SummaryCounters::create_copy_tasks))
+           << "), ";
+        ss << "QueryTask:(Req="
+           << format_rate_pair(delta(&SummaryCounters::query_tasks) -
+                                   delta(&SummaryCounters::query_task_fails),
+                               delta(&SummaryCounters::query_tasks))
+           << "), ";
+        ss << "FetchTasks:(Req="
+           << format_rate_pair(delta(&SummaryCounters::fetch_tasks) -
+                                   delta(&SummaryCounters::fetch_task_fails),
+                               delta(&SummaryCounters::fetch_tasks))
+           << "), ";
+        ss << "MarkTaskToComplete:(Req="
+           << format_rate_pair(
+                  delta(&SummaryCounters::mark_task_to_complete_requests) -
+                      delta(&SummaryCounters::mark_task_to_complete_fails),
+                  delta(&SummaryCounters::mark_task_to_complete_requests))
+           << ")";
+    }
     // Eviction counters are cumulative. Request counters above are reported as
     // window rates, but eviction totals are used to track long-running pressure
     // and should not reset after each admin metrics snapshot.
-    ss << " | Eviction: "
-       << "Success/Attempts=" << eviction_success << "/" << eviction_attempts
-       << ", "
-       << "AllocFail=" << delta(&SummaryCounters::put_start_alloc_fails) << ", "
-       << "PartialAlloc=" << delta(&SummaryCounters::put_start_partial_allocs)
-       << ", "
-       << "keys=" << evicted_key_count << ", "
-       << "size=" << byte_size_to_string(evicted_size);
-    // mem eviction
-    ss << " | Mem Eviction: "
-       << "Success/Attempts=" << mem_eviction_success << "/"
-       << mem_eviction_attempts << ", "
-       << "keys=" << mem_evicted_key_count << ", "
-       << "size=" << byte_size_to_string(mem_evicted_size);
-    // nof eviction
-    ss << " | NoF Eviction: "
-       << "Success/Attempts=" << nof_eviction_success << "/"
-       << nof_eviction_attempts << ", "
-       << "keys=" << nof_evicted_key_count << ", "
-       << "size=" << byte_size_to_string(nof_evicted_size);
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kEviction))) {
+        ss << "Eviction: "
+           << "Success/Attempts=" << eviction_success << "/"
+           << eviction_attempts
+           << ", "
+           << "AllocFail=" << delta(&SummaryCounters::put_start_alloc_fails)
+           << ", "
+           << "PartialAlloc="
+           << delta(&SummaryCounters::put_start_partial_allocs)
+           << ", "
+           << "keys=" << evicted_key_count << ", "
+           << "size=" << byte_size_to_string(evicted_size);
+        // mem eviction
+        ss << " | Mem Eviction: "
+           << "Success/Attempts=" << mem_eviction_success << "/"
+           << mem_eviction_attempts << ", "
+           << "keys=" << mem_evicted_key_count << ", "
+           << "size=" << byte_size_to_string(mem_evicted_size);
+        // nof eviction
+        ss << " | NoF Eviction: "
+           << "Success/Attempts=" << nof_eviction_success << "/"
+           << nof_eviction_attempts << ", "
+           << "keys=" << nof_evicted_key_count << ", "
+           << "size=" << byte_size_to_string(nof_evicted_size);
+    }
 
     // Report-driven IO Pattern policy execution summary (cumulative)
-    ss << " | IO Pattern (report-driven): "
-       << "cycles=" << io_pattern_report_cycles_.value() << ", "
-       << "evict=" << io_pattern_report_evictions_.value() << "/"
-       << io_pattern_report_eviction_failures_.value() << ", "
-       << "prefetch=" << io_pattern_report_prefetches_.value() << "/"
-       << io_pattern_report_prefetch_failures_.value() << ", "
-       << "admit=" << io_pattern_report_admissions_.value() << "/"
-       << io_pattern_report_admission_failures_.value() << ", "
-       << "degraded=" << io_pattern_report_degraded_.value();
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kIoPattern))) {
+        ss << "IO Pattern (report-driven): "
+           << "cycles=" << io_pattern_report_cycles_.value() << ", "
+           << "evict=" << io_pattern_report_evictions_.value() << "/"
+           << io_pattern_report_eviction_failures_.value() << ", "
+           << "prefetch=" << io_pattern_report_prefetches_.value() << "/"
+           << io_pattern_report_prefetch_failures_.value() << ", "
+           << "admit=" << io_pattern_report_admissions_.value() << "/"
+           << io_pattern_report_admission_failures_.value() << ", "
+           << "degraded=" << io_pattern_report_degraded_.value();
+    }
 
     std::optional<io_pattern::IoPatternObservabilitySnapshot> observation;
     io_pattern::PolicyFeedbackStats feedback;
@@ -2825,12 +3381,14 @@ std::string MasterMetricManager::get_summary_string(
             feedback = runtime->FeedbackSnapshot();
         }
     }
-    if (observation) {
+    if (observation &&
+        begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kIoPattern))) {
         // Keep precision local: small deltas must remain visible without
         // changing the formatting of the rest of the admin summary.
         std::ostringstream io_summary;
         io_summary
-            << std::setprecision(6) << " | IO Pattern (runtime, lifetime): "
+            << std::setprecision(6) << "IO Pattern (runtime, lifetime): "
             << "collect_latency_max_us=" << observation->collect_latency_us
             << ", analyze_latency_max_us=" << observation->analyze_latency_us
             << ", policy_decision_qps=" << observation->policy_decision_qps
@@ -2849,30 +3407,31 @@ std::string MasterMetricManager::get_summary_string(
     }
 
     // Discard summary
-    ss << " | Discard: "
-       << "Released/Total=" << put_start_release_cnt << "/"
-       << put_start_discard_cnt << ", StagingSize="
-       << byte_size_to_string(put_start_discarded_staging_size);
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kEviction))) {
+        ss << "Discard: "
+           << "Released/Total=" << put_start_release_cnt << "/"
+           << put_start_discard_cnt << ", StagingSize="
+           << byte_size_to_string(put_start_discarded_staging_size);
+    }
 
     // Promotion-on-hit summary (counters are cumulative, not deltas; the
     // gauge is current-state).
-    ss << " | Promotion: "
-       << "in_flight=" << promotion_in_flight_metric_.value() << ", "
-       << "admitted=" << promotion_admitted_.value() << ", "
-       << "completed=" << promotion_completed_.value() << ", "
-       << "failed=" << promotion_failed_.value() << ", "
-       << "cancelled=" << promotion_cancelled_.value() << ", "
-       << "expired=" << promotion_expired_.value() << ", "
-       << "bytes=" << byte_size_to_string(promotion_completed_bytes_.value())
-       << ", "
-       << "rejected(freq/wm/cap)=" << promotion_rejected_frequency_.value()
-       << "/" << promotion_rejected_watermark_.value() << "/"
-       << promotion_rejected_cap_.value();
-
-    // Snapshot summary
-    ss << " | Snapshots: "
-       << "Success=" << snapshot_success_.value() << ", "
-       << "Fail=" << snapshot_fail_.value();
+    if (begin_section(
+            static_cast<uint32_t>(MasterMetricsSection::kPromotion))) {
+        ss << "Promotion: "
+           << "in_flight=" << promotion_in_flight_metric_.value() << ", "
+           << "admitted=" << promotion_admitted_.value() << ", "
+           << "completed=" << promotion_completed_.value() << ", "
+           << "failed=" << promotion_failed_.value() << ", "
+           << "cancelled=" << promotion_cancelled_.value() << ", "
+           << "expired=" << promotion_expired_.value() << ", "
+           << "bytes="
+           << byte_size_to_string(promotion_completed_bytes_.value()) << ", "
+           << "rejected(freq/wm/cap)=" << promotion_rejected_frequency_.value()
+           << "/" << promotion_rejected_watermark_.value() << "/"
+           << promotion_rejected_cap_.value();
+    }
 
     return ss.str();
 }

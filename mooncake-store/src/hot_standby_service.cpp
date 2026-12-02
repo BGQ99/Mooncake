@@ -4,25 +4,40 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <set>
 #include <thread>
 
-#include "etcd_helper.h"
-#include "ha/kv/etcd_ha_kv_backend.h"
+#include "ha/kv/ha_kv_backend_factory.h"
 #include "ha_metric_manager.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
-#include "vsegment/vsegment_ha.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "vsegment/vsegment_ha.h"
 
 namespace mooncake {
+
+namespace {
+
+HotStandbyService::VSegmentStateMap ToVSegmentStateMap(
+    std::vector<vsegment::PartitionVSegmentSnapshot> partitions) {
+    HotStandbyService::VSegmentStateMap states;
+    for (auto& partition : partitions) {
+        std::string id = partition.partition_id;
+        states[std::move(id)] = std::move(partition);
+    }
+    return states;
+}
+
+}  // namespace
 
 HotStandbyService::HotStandbyService(const HotStandbyConfig& config)
     : config_(config) {
     metadata_store_ = std::make_unique<StandbyMetadataStore>();
-    // Per-source OpLogApplier/reader replicas are created in Start() with the
-    // resolved cluster_id and source list.
+    // OpLogApplier is re-created in Start() with the resolved cluster_id.
+    oplog_applier_ = std::make_unique<OpLogApplier>(metadata_store_.get());
 
     // Register callback for state change logging and metrics.
     state_machine_.RegisterCallback([this](StandbyState old_state,
@@ -48,114 +63,6 @@ HotStandbyService::HotStandbyService(const HotStandbyConfig& config)
     });
 }
 
-// StandbyMetadataStore implementation
-bool HotStandbyService::StandbyMetadataStore::PutMetadata(
-    const std::string& tenant_id, const std::string& key,
-    const StandbyObjectMetadata& metadata) {
-    const auto normalized = NormalizeTenantId(tenant_id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    // 单调 seq 防护（重放幂等）：严格更旧的条目不覆盖已存储的更新条目。
-    // 正常 standby 跟随（按流序应用）不会触发；防的是 OpLog 重放路径
-    // （MasterService 自恢复 / 冷接管死 owner 重放）复用本原语时的
-    // 重复 / 乱序二次应用——定局集合（oplog_replay_finalized_sources_）
-    // 是内存态，跨重启丢失后二次重放由此兜底。seq 相等时保持旧语义
-    // （覆盖），不改同 seq 边角行为。
-    auto& tenant_store = store_[normalized];
-    const auto found = tenant_store.find(key);
-    if (found != tenant_store.end() &&
-        metadata.last_sequence_id < found->second.last_sequence_id) {
-        VLOG(1) << "StandbyMetadataStore: stale entry skipped tenant="
-                << normalized << ", key=" << key
-                << ", incoming_seq=" << metadata.last_sequence_id
-                << ", stored_seq=" << found->second.last_sequence_id;
-        return true;
-    }
-    tenant_store[key] = metadata;
-    VLOG(2) << "StandbyMetadataStore: stored metadata for tenant=" << normalized
-            << ", key=" << key << ", replicas=" << metadata.replicas.size()
-            << ", size=" << metadata.size;
-    return true;
-}
-
-bool HotStandbyService::StandbyMetadataStore::Put(const std::string& key,
-                                                  const std::string& payload) {
-    // Legacy interface - create empty metadata for default tenant
-    StandbyObjectMetadata metadata;
-    std::lock_guard<std::mutex> lock(mutex_);
-    store_["default"][key] = metadata;
-    return true;
-}
-
-std::optional<StandbyObjectMetadata>
-HotStandbyService::StandbyMetadataStore::GetMetadata(
-    const std::string& tenant_id, const std::string& key) const {
-    const auto normalized = NormalizeTenantId(tenant_id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant_it = store_.find(normalized);
-    if (tenant_it == store_.end()) return std::nullopt;
-    auto it = tenant_it->second.find(key);
-    if (it == tenant_it->second.end()) return std::nullopt;
-    return it->second;
-}
-
-bool HotStandbyService::StandbyMetadataStore::Remove(
-    const std::string& tenant_id, const std::string& key) {
-    const auto normalized = NormalizeTenantId(tenant_id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant_it = store_.find(normalized);
-    if (tenant_it == store_.end()) return false;
-    auto it = tenant_it->second.find(key);
-    if (it == tenant_it->second.end()) return false;
-    tenant_it->second.erase(it);
-    if (tenant_it->second.empty()) {
-        store_.erase(tenant_it);
-    }
-    return true;
-}
-
-bool HotStandbyService::StandbyMetadataStore::Exists(
-    const std::string& tenant_id, const std::string& key) const {
-    const auto normalized = NormalizeTenantId(tenant_id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant_it = store_.find(normalized);
-    if (tenant_it == store_.end()) return false;
-    return tenant_it->second.find(key) != tenant_it->second.end();
-}
-
-size_t HotStandbyService::StandbyMetadataStore::GetKeyCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    size_t total = 0;
-    for (const auto& [tid, tenant_map] : store_) {
-        total += tenant_map.size();
-    }
-    return total;
-}
-
-size_t HotStandbyService::StandbyMetadataStore::GetKeyCountForTenant(
-    const std::string& tenant_id) const {
-    const auto normalized = NormalizeTenantId(tenant_id);
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = store_.find(normalized);
-    return it == store_.end() ? 0 : it->second.size();
-}
-
-void HotStandbyService::StandbyMetadataStore::Clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    store_.clear();
-}
-
-void HotStandbyService::StandbyMetadataStore::Snapshot(
-    std::vector<StandbyObjectEntry>& out) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    out.clear();
-    for (const auto& [tenant_id, tenant_store] : store_) {
-        for (const auto& [key, metadata] : tenant_store) {
-            out.push_back(StandbyObjectEntry{NormalizeTenantId(tenant_id), key,
-                                             metadata});
-        }
-    }
-}
-
 HotStandbyService::~HotStandbyService() {
     // Always ensure threads are joined, regardless of state
     // This prevents std::terminate() if threads are still joinable
@@ -169,6 +76,15 @@ HotStandbyService::~HotStandbyService() {
     if (verification_thread_.joinable()) {
         verification_thread_.join();
     }
+}
+
+ErrorCode HotStandbyService::Start(const std::string& primary_address,
+                                   const std::string& oplog_endpoints,
+                                   const std::string& cluster_id) {
+    // Single-leader standby: one unpartitioned source (main's layout).
+    return Start(ha::MasterSources{ha::MasterSource{std::string(),
+                                                    primary_address}},
+                 oplog_endpoints, cluster_id);
 }
 
 ErrorCode HotStandbyService::Start(const std::vector<ha::MasterSource>& sources,
@@ -192,11 +108,26 @@ ErrorCode HotStandbyService::Start(const std::vector<ha::MasterSource>& sources,
     if (verification_thread_.joinable()) {
         verification_thread_.join();
     }
+    if (!metadata_store_) {
+        metadata_store_ = std::make_unique<StandbyMetadataStore>();
+    }
+    const bool preserve_baseline = preserve_promotion_baseline_;
+    batch_standby_reader_.reset();
     sources_.clear();
-    batch_standby_kv_backend_.reset();
-    baseline_segments_.clear();
+    if (!preserve_baseline) {
+        batch_standby_kv_backend_.reset();
+        batch_snapshot_baseline_.reset();
+        batch_snapshot_producer_view_version_ = 0;
+        preserved_segments_.clear();
+        {
+            std::lock_guard<std::mutex> cursor_lock(
+                batch_snapshot_cursor_mutex_);
+            last_applied_batch_snapshot_prefix_.reset();
+        }
+    }
 
     last_error_.store(ErrorCode::OK, std::memory_order_release);
+    recovering_.store(false, std::memory_order_release);
 
     // Trigger START event
     auto result = state_machine_.ProcessEvent(StandbyEvent::START);
@@ -205,26 +136,43 @@ ErrorCode HotStandbyService::Start(const std::vector<ha::MasterSource>& sources,
         return ErrorCode::INTERNAL_ERROR;  // State machine rejected START
     }
 
+    if (!preserve_baseline) {
+        HAMetricManager::instance().reset_snapshot_runtime(
+            config_.enable_snapshot_bootstrap &&
+            batch_oplog_snapshot_provider_ != nullptr);
+    }
     config_.sources = sources;
+    config_.primary_address =
+        sources.empty() ? std::string() : sources.front().address;
+    // Partitioned (per-master) streams exist only in multi-submaster
+    // clusters; see ha::OpLogSourceId.
+    multi_source_ = !sources.empty() && !ha::IsUnpartitionedSingleSource(sources);
     oplog_endpoints_ = oplog_endpoints;
     cluster_id_ = cluster_id;
 
     if (config_.enable_oplog_following) {
-#ifdef STORE_USE_ETCD
+        // Injected test backends exercise the production Start/replication
+        // path without a live etcd cluster (and without STORE_USE_ETCD).
         if (!catch_up_batch_kv_backend_for_testing_) {
-            ErrorCode err =
-                EtcdHelper::ConnectToEtcdStoreClient(oplog_endpoints.c_str());
-            if (err != ErrorCode::OK) {
-                LOG(ERROR) << "Failed to connect to etcd: " << oplog_endpoints;
+            ha::HABackendSpec spec;
+            spec.type = oplog_backend_type_;
+            spec.connstring = oplog_endpoints;
+            spec.cluster_namespace = cluster_id;
+            auto backend = CreateHaKvBackend(spec);
+            if (!backend) {
+                if (backend.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_MODE) {
+                    state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+                    LOG(ERROR) << "Batch-record OpLog backend is not compiled "
+                                  "in";
+                    return ErrorCode::INTERNAL_ERROR;
+                }
+                LOG(ERROR) << "Failed to open OpLog backend: "
+                           << toString(backend.error());
                 state_machine_.ProcessEvent(StandbyEvent::CONNECTION_FAILED);
-                return err;
+                return backend.error();
             }
+            batch_standby_kv_backend_ = std::move(backend.value());
         }
-#else
-        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
-        LOG(ERROR) << "Batch-record OpLog requires STORE_USE_ETCD";
-        return ErrorCode::INTERNAL_ERROR;
-#endif
     }
 
     state_machine_.ProcessEvent(StandbyEvent::CONNECTED);
@@ -245,43 +193,35 @@ ErrorCode HotStandbyService::Start(const std::vector<ha::MasterSource>& sources,
 }
 
 uint64_t HotStandbyService::GetLocalLastAppliedSequenceIdLocked() const {
-    uint64_t max_applied = 0;
-    for (const auto& [source_id, replica] : sources_) {
-        if (replica.applier) {
+    if (multi_source_) {
+        // Sources have independent sequence spaces; report the furthest.
+        uint64_t max_applied = 0;
+        for (const auto& [source_id, replica] : sources_) {
             const uint64_t expected = replica.applier->GetExpectedSequenceId();
-            const uint64_t applied = expected > 0 ? expected - 1 : 0;
-            max_applied = std::max(max_applied, applied);
+            max_applied =
+                std::max<uint64_t>(max_applied, expected > 0 ? expected - 1 : 0);
         }
+        return max_applied > 0 ? max_applied
+                               : applied_seq_id_.load(std::memory_order_acquire);
     }
-    if (max_applied > 0) {
-        return max_applied;
+    if (oplog_applier_) {
+        uint64_t expected = oplog_applier_->GetExpectedSequenceId();
+        return expected > 0 ? expected - 1 : 0;
     }
     return applied_seq_id_.load(std::memory_order_acquire);
 }
 
-void HotStandbyService::CollectSegmentsLocked(
-    std::vector<StandbySegmentInfo>& out) const {
-    out.clear();
-    // Merge segment registries across per-source appliers, deduplicating by
-    // transport_endpoint (segment identity in StandbySegmentRegistry).
-    std::unordered_map<std::string, StandbySegmentInfo> by_endpoint;
-    for (const auto& [source_id, replica] : sources_) {
-        if (!replica.applier) {
-            continue;
-        }
-        for (const auto& segment :
-             replica.applier->GetSegmentRegistry().GetAllSegments()) {
-            by_endpoint[segment.transport_endpoint] = segment;
-        }
-    }
-    out.reserve(by_endpoint.size());
-    for (const auto& [endpoint, segment] : by_endpoint) {
-        out.push_back(segment);
-    }
-}
-
 ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
     uint64_t& baseline_seq_id) {
+    if (multi_source_) {
+        // No batch snapshot or compaction for partitioned streams: every
+        // source replays from its beginning onto the (possibly already
+        // populated) shared store, as in SP930. Replays are idempotent for
+        // object puts/removes and VSegment full checkpoints.
+        preserve_promotion_baseline_ = false;
+        baseline_seq_id = 0;
+        return ErrorCode::OK;
+    }
     const uint64_t local_last_seq_id = GetLocalLastAppliedSequenceIdLocked();
     const bool has_local_metadata =
         metadata_store_ && metadata_store_->GetKeyCount() > 0;
@@ -295,25 +235,41 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
         metadata_store_ = std::make_unique<StandbyMetadataStore>();
     }
 
-    if (!config_.enable_oplog_following) {
-        if (metadata_store_ && metadata_store_->GetKeyCount() > 0) {
-            LOG(INFO) << "Snapshot-only restart discards local metadata and "
-                         "reloads the latest catalog snapshot";
+    oplog_applier_ =
+        std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
+    if (batch_oplog_snapshot_provider_ && config_.enable_snapshot_bootstrap) {
+        if (preserve_promotion_baseline_ && metadata_store_ &&
+            batch_snapshot_baseline_) {
+            const uint64_t preserved_seq = batch_snapshot_baseline_->last_seq;
+            oplog_applier_->Recover(preserved_seq);
+            if (!preserved_segments_.empty()) {
+                oplog_applier_->LoadSegmentRegistry(preserved_segments_);
+            }
+            preserved_segments_.clear();
+            preserve_promotion_baseline_ = false;
+            applied_seq_id_.store(preserved_seq, std::memory_order_release);
+            primary_seq_id_.store(preserved_seq, std::memory_order_release);
+            HAMetricManager::instance().set_oplog_applied_sequence_id(
+                static_cast<int64_t>(preserved_seq));
+            baseline_seq_id = preserved_seq;
+            {
+                std::lock_guard<std::mutex> cursor_lock(
+                    batch_snapshot_cursor_mutex_);
+                last_applied_batch_snapshot_prefix_ = *batch_snapshot_baseline_;
+            }
+            LOG(INFO) << "Standby restart resumes preserved promotion cursor, "
+                      << "applied_seq=" << preserved_seq
+                      << ", batch_id=" << batch_snapshot_baseline_->batch_id;
+            return ErrorCode::OK;
         }
-
-        auto snapshot_err = LoadSnapshotBaselineLocked(baseline_seq_id);
-        if (snapshot_err != ErrorCode::OK) {
-            return snapshot_err;
-        }
-        applied_seq_id_.store(baseline_seq_id, std::memory_order_release);
-        primary_seq_id_.store(baseline_seq_id, std::memory_order_release);
-        return ErrorCode::OK;
+        preserve_promotion_baseline_ = false;
+        return LoadBatchOpLogSnapshotBaselineLocked(baseline_seq_id);
     }
-
     if (has_recoverable_local_state) {
         LOG(INFO) << "Standby warm start: reuse local metadata (keys="
                   << metadata_store_->GetKeyCount()
                   << "), recover last_seq_id=" << local_last_seq_id;
+        oplog_applier_->Recover(local_last_seq_id);
         baseline_seq_id = local_last_seq_id;
     } else {
         auto snapshot_err = LoadSnapshotBaselineLocked(baseline_seq_id);
@@ -324,6 +280,8 @@ ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
 
     applied_seq_id_.store(baseline_seq_id, std::memory_order_release);
     primary_seq_id_.store(baseline_seq_id, std::memory_order_release);
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
+        static_cast<int64_t>(baseline_seq_id));
     return ErrorCode::OK;
 }
 
@@ -331,57 +289,44 @@ ErrorCode HotStandbyService::LoadSnapshotBaselineLocked(
     uint64_t& baseline_seq_id) {
     baseline_seq_id = 0;
     metadata_store_->Clear();
-    baseline_segments_.clear();
+    ResetVSegmentPartitions({});
+    oplog_applier_->Recover(0);
+    return ErrorCode::OK;
+}
 
-    if (!config_.enable_snapshot_bootstrap || !snapshot_provider_) {
-        return ErrorCode::OK;
-    }
-
-    auto snapshot_result = snapshot_provider_->LoadLatestSnapshot(cluster_id_);
-    if (!snapshot_result) {
-        if (config_.enable_oplog_following) {
-            LOG(WARNING) << "Failed to load snapshot baseline, falling back "
-                            "to OpLog-only bootstrap: "
-                         << toString(snapshot_result.error());
-            return ErrorCode::OK;
-        }
-        LOG(ERROR) << "Failed to load snapshot baseline for snapshot-only "
-                   << "standby bootstrap: "
-                   << toString(snapshot_result.error());
-        return snapshot_result.error();
+ErrorCode HotStandbyService::LoadBatchOpLogSnapshotBaselineLocked(
+    uint64_t& baseline_seq_id) {
+    baseline_seq_id = 0;
+    auto temporary_metadata = std::make_unique<StandbyMetadataStore>();
+    auto temporary_applier =
+        std::make_unique<OpLogApplier>(temporary_metadata.get(), cluster_id_);
+    StandbySegmentRegistry temporary_registry;
+    auto restored = batch_oplog_snapshot_provider_->RestoreBaseline(
+        *temporary_metadata, temporary_registry, temporary_applier.get());
+    if (!restored) {
+        return restored.error();
     }
 
-    if (!snapshot_result->has_value()) {
-        if (config_.enable_oplog_following) {
-            LOG(INFO) << "No snapshot available, falling back to OpLog-only "
-                         "bootstrap";
-        } else {
-            LOG(INFO) << "No snapshot available for snapshot-only bootstrap; "
-                         "standby starts from empty baseline";
-        }
-        return ErrorCode::OK;
-    }
-
-    const auto& snapshot = snapshot_result->value();
-    LOG(INFO) << "Loaded snapshot baseline: snapshot_id="
-              << snapshot.snapshot_id
-              << ", snapshot_seq_id=" << snapshot.snapshot_sequence_id
-              << ", keys=" << snapshot.metadata.size();
-    for (const auto& entry : snapshot.metadata) {
-        metadata_store_->PutMetadata(entry.tenant_id, entry.key,
-                                     entry.metadata);
-    }
-    // Load segment registry from snapshot; applied to each per-source applier
-    // when OpLog following starts.
-    baseline_segments_ = snapshot.segments;
-    {
-        std::lock_guard<std::mutex> lock(vsegment_mutex_);
-        vsegment_partitions_.clear();
-        for (const auto& partition : snapshot.vsegment_partitions) {
-            vsegment_partitions_[partition.partition_id] = partition;
-        }
-    }
-    baseline_seq_id = snapshot.snapshot_sequence_id;
+    LOG(INFO) << "Batch snapshot bootstrap complete: snapshot_seq="
+              << restored->last_included_seq
+              << " applied_seq=" << restored->last_applied_seq;
+    // The provider has already replayed the suffix in temporary state. The
+    // running reader/applier starts from that proven final sequence.
+    metadata_store_ = std::move(temporary_metadata);
+    oplog_applier_ = std::move(temporary_applier);
+    ResetVSegmentPartitions(std::move(restored->vsegment_partitions));
+    baseline_seq_id = oplog_applier_->GetExpectedSequenceId() - 1;
+    batch_snapshot_baseline_ =
+        DurablePrefix{.batch_id = restored->last_applied_batch_id,
+                      .last_seq = restored->last_applied_seq};
+    batch_snapshot_producer_view_version_ = restored->producer_view_version;
+    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        metrics.applied_batch = batch_snapshot_baseline_->batch_id;
+    });
+    applied_seq_id_.store(baseline_seq_id, std::memory_order_release);
+    primary_seq_id_.store(baseline_seq_id, std::memory_order_release);
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
+        static_cast<int64_t>(baseline_seq_id));
     return ErrorCode::OK;
 }
 
@@ -390,24 +335,46 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
     (void)baseline_seq_id;
     if (catch_up_batch_kv_backend_for_testing_) {
         batch_standby_kv_backend_ = catch_up_batch_kv_backend_for_testing_;
-    } else {
-        batch_standby_kv_backend_ = std::make_shared<EtcdHaKvBackend>();
+    } else if (!batch_standby_kv_backend_) {
+        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+        LOG(ERROR) << "Batch-record OpLog backend was not opened";
+        return ErrorCode::INTERNAL_ERROR;
     }
-
-    sources_.clear();
-    for (const auto& source : config_.sources) {
-        auto applier =
-            std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
-        applier->LoadSegmentRegistry(baseline_segments_);
-        applier->SetVSegmentStateHandler(
-            [this](const OpLogEntry& entry) {
-                return ApplyVSegmentState(entry);
-            });
-        auto reader = std::make_unique<OpLogBatchStandbyReader>(
-            cluster_id_, *batch_standby_kv_backend_, *applier, source.master_id);
-        sources_.emplace(
-            source.master_id,
-            SourceReplica{std::move(applier), std::move(reader)});
+    if (multi_source_) {
+        for (const auto& source : config_.sources) {
+            auto applier = std::make_unique<OpLogApplier>(metadata_store_.get(),
+                                                          cluster_id_);
+            InstallVSegmentHandler(*applier);
+            auto reader = std::make_unique<OpLogBatchStandbyReader>(
+                cluster_id_, *batch_standby_kv_backend_, *applier,
+                source.master_id);
+            sources_.emplace(source.master_id,
+                             SourceReplica{std::move(applier), std::move(reader)});
+        }
+        state_machine_.ProcessEvent(StandbyEvent::SYNC_COMPLETE);
+        replication_loop_running_.store(true, std::memory_order_release);
+        replication_thread_ =
+            std::thread(&HotStandbyService::ReplicationLoop, this);
+        if (config_.enable_verification) {
+            verification_thread_ =
+                std::thread(&HotStandbyService::VerificationLoop, this);
+        }
+        LOG(INFO) << "HotStandbyService started (multi-source), cluster="
+                  << cluster_id_ << ", sources=" << sources_.size()
+                  << ", state=" << StandbyStateToString(GetState());
+        return ErrorCode::OK;
+    }
+    InstallVSegmentHandler(*oplog_applier_);
+    batch_standby_reader_ = std::make_unique<OpLogBatchStandbyReader>(
+        cluster_id_, *batch_standby_kv_backend_, *oplog_applier_);
+    if (batch_snapshot_baseline_) {
+        const ErrorCode cursor_error =
+            batch_standby_reader_->SetBaselineCursor(*batch_snapshot_baseline_);
+        if (cursor_error != ErrorCode::OK) {
+            return cursor_error;
+        }
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_ = *batch_snapshot_baseline_;
     }
 
     state_machine_.ProcessEvent(StandbyEvent::SYNC_COMPLETE);
@@ -420,8 +387,7 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
     }
 
     LOG(INFO) << "HotStandbyService started, watching OpLog for cluster: "
-              << cluster_id_ << ", sources=" << sources_.size()
-              << ", state=" << StandbyStateToString(GetState());
+              << cluster_id_ << ", state=" << StandbyStateToString(GetState());
     return ErrorCode::OK;
 }
 
@@ -458,7 +424,12 @@ void HotStandbyService::SetCatchUpBatchKvBackendForTesting(
     catch_up_batch_kv_backend_for_testing_ = std::move(backend);
 }
 
+void HotStandbyService::SetOpLogBackendType(ha::HABackendType type) {
+    oplog_backend_type_ = type;
+}
+
 void HotStandbyService::StopReplicationLoop() {
+    CancelSnapshotCapture();
     replication_loop_running_.store(false, std::memory_order_release);
     replication_loop_cv_.notify_all();
     if (replication_thread_.joinable()) {
@@ -475,6 +446,9 @@ void HotStandbyService::Stop() {
         return;
     }
 
+    if (current_state != StandbyState::PROMOTED) {
+        NotifySnapshotStop();
+    }
     state_machine_.ProcessEvent(StandbyEvent::STOP);
     StopReplicationLoop();
 
@@ -487,62 +461,62 @@ void HotStandbyService::Stop() {
               << StandbyStateToString(GetState());
 }
 
-ErrorCode HotStandbyService::UpdateSources(
-    const std::vector<ha::MasterSource>& sources,
-    const std::string& oplog_endpoints,
-    const std::string& cluster_id) {
-    // 判断是否需要重绑（比较 master_id 集合）。
-    bool running = false;
-    bool changed = false;
+std::optional<DurablePrefix>
+HotStandbyService::GetLastAppliedBatchOpLogSnapshotPrefix() const {
+    std::lock_guard<std::mutex> lock(batch_snapshot_cursor_mutex_);
+    return last_applied_batch_snapshot_prefix_;
+}
+
+void HotStandbyService::CancelBatchOpLogSnapshotCapture() {
+    CancelSnapshotCapture();
+}
+
+void HotStandbyService::SetBatchOpLogSnapshotCaptureReleasedCallback(
+    SnapshotLifecycleCallback callback) {
+    std::lock_guard<std::mutex> lock(snapshot_lifecycle_callback_mutex_);
+    snapshot_capture_released_callback_ = std::move(callback);
+}
+
+void HotStandbyService::SetBatchOpLogSnapshotPromotionCallback(
+    SnapshotLifecycleCallback callback) {
+    std::lock_guard<std::mutex> lock(snapshot_lifecycle_callback_mutex_);
+    snapshot_promotion_callback_ = std::move(callback);
+}
+
+void HotStandbyService::SetBatchOpLogSnapshotStopCallback(
+    SnapshotLifecycleCallback callback) {
+    std::lock_guard<std::mutex> lock(snapshot_lifecycle_callback_mutex_);
+    snapshot_stop_callback_ = std::move(callback);
+}
+
+void HotStandbyService::NotifySnapshotPromotion() {
+    SnapshotLifecycleCallback callback;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        running = IsRunning();
-        if (running) {
-            if (config_.sources.size() != sources.size()) {
-                changed = true;
-            } else {
-                std::set<std::string> old_ids;
-                std::set<std::string> new_ids;
-                for (const auto& s : config_.sources) {
-                    old_ids.insert(s.master_id);
-                }
-                for (const auto& s : sources) {
-                    new_ids.insert(s.master_id);
-                }
-                changed = (old_ids != new_ids);
-            }
-        }
+        std::lock_guard<std::mutex> lock(snapshot_lifecycle_callback_mutex_);
+        callback = snapshot_promotion_callback_;
     }
+    if (callback) {
+        callback();
+    }
+}
 
-    if (!running) {
-        return Start(sources, oplog_endpoints, cluster_id);
+void HotStandbyService::NotifySnapshotStop() {
+    SnapshotLifecycleCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(snapshot_lifecycle_callback_mutex_);
+        callback = snapshot_stop_callback_;
     }
-    if (!changed) {
-        return ErrorCode::OK;
+    if (callback) {
+        callback();
     }
-
-    // 运行中且源集合变化：停止后重启。metadata_store_ 是成员变量，Stop 不
-    // 清空，Start 里 PrepareBootstrapBaselineLocked 会复用已回放的元数据。
-    LOG(INFO) << "HotStandbyService rebinding replay sources: "
-              << config_.sources.size() << " -> " << sources.size();
-    Stop();
-    return Start(sources, oplog_endpoints, cluster_id);
 }
 
 StandbySyncStatus HotStandbyService::GetSyncStatus() const {
     StandbySyncStatus status;
 
-    // Get applied sequence ID from per-source OpLogAppliers (max across
-    // sources; each source owns an independent sequence space).
-    uint64_t max_applied = 0;
-    for (const auto& [source_id, replica] : sources_) {
-        if (replica.applier) {
-            const uint64_t expected = replica.applier->GetExpectedSequenceId();
-            max_applied = std::max(max_applied, expected > 0 ? expected - 1 : 0);
-        }
-    }
-    status.applied_seq_id =
-        max_applied > 0 ? max_applied : applied_seq_id_.load();
+    // Callbacks can query status while mutex_ is held or state is swapped.
+    status.applied_seq_id = applied_seq_id_.load();
+    status.is_recovering = recovering_.load(std::memory_order_acquire);
 
     // Primary sequence ID (best-effort): updated by ReplicationLoop via etcd
     // `/latest`.
@@ -569,6 +543,9 @@ StandbySyncStatus HotStandbyService::GetSyncStatus() const {
 }
 
 bool HotStandbyService::IsReadyForPromotion() const {
+    if (recovering_.load(std::memory_order_acquire)) {
+        return false;
+    }
     // Use state machine to check if ready for promotion
     if (!state_machine_.IsReadyForPromotion()) {
         return false;
@@ -587,7 +564,7 @@ bool HotStandbyService::IsReadyForPromotion() const {
             << "will be synced after promotion.";
     }
 
-    // NOTE: unresolved-gap check is deferred to PromoteLockedInternal, which
+    // NOTE: unresolved-gap check is deferred to PreparePromotionLocked, which
     // runs gap resolution + final catch-up first and only rejects promotion
     // when gaps remain after both attempts. Checking here would return a
     // misleading UNAVAILABLE_IN_CURRENT_STATUS before gap resolution runs.
@@ -595,81 +572,198 @@ bool HotStandbyService::IsReadyForPromotion() const {
 }
 
 ErrorCode HotStandbyService::FinalCatchUpForPromotionLocked(
-    uint64_t current_applied_seq_id) {
+    uint64_t current_applied_seq_id, PromotionCatchUpPolicy policy) {
     (void)current_applied_seq_id;
     if (!config_.enable_oplog_following) {
         LOG(INFO) << "Promotion does not require final OpLog catch-up";
         return ErrorCode::OK;
     }
-    if (sources_.empty()) {
-        LOG(INFO) << "Final catch-up skipped: no OpLog sources";
-        return ErrorCode::OK;
+    if (!oplog_applier_) {
+        LOG(ERROR) << "Final catch-up requires OpLogApplier";
+        return ErrorCode::INTERNAL_ERROR;
     }
 
     if (catch_up_batch_kv_backend_for_testing_) {
         return FinalCatchUpBatchRecordsLocked(
-            *catch_up_batch_kv_backend_for_testing_);
+            *catch_up_batch_kv_backend_for_testing_, policy);
+    }
+    if (batch_standby_kv_backend_) {
+        return FinalCatchUpBatchRecordsLocked(*batch_standby_kv_backend_,
+                                              policy);
     }
 
-    EtcdHaKvBackend batch_backend;
-    return FinalCatchUpBatchRecordsLocked(batch_backend);
+    ha::HABackendSpec spec;
+    spec.type = oplog_backend_type_;
+    spec.connstring = oplog_endpoints_;
+    spec.cluster_namespace = cluster_id_;
+    auto backend = CreateHaKvBackend(spec);
+    if (!backend) {
+        LOG(ERROR) << "Final OpLog catch-up failed to open backend: "
+                   << toString(backend.error());
+        return backend.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_MODE
+                   ? ErrorCode::INTERNAL_ERROR
+                   : backend.error();
+    }
+    return FinalCatchUpBatchRecordsLocked(*backend.value(), policy);
 }
 
 ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
-    HaKvBackend& backend) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    HaKvBackend& backend, PromotionCatchUpPolicy policy) {
+    if (!multi_source_) {
+        return CatchUpSourceLocked(backend, *oplog_applier_,
+                                   batch_standby_reader_.get(), std::string(),
+                                   policy);
+    }
+    // Each partitioned stream must be fully caught up; main's policy (and
+    // its deadline) applies per source.
+    for (auto& [source_id, replica] : sources_) {
+        const ErrorCode error =
+            CatchUpSourceLocked(backend, *replica.applier,
+                                replica.reader.get(), source_id, policy);
+        if (error != ErrorCode::OK) {
+            LOG(ERROR) << "Final OpLog catch-up failed for source="
+                       << source_id << ", err=" << toString(error);
+            return error;
+        }
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode HotStandbyService::CatchUpSourceLocked(
+    HaKvBackend& backend, OpLogApplier& applier,
+    OpLogBatchStandbyReader* source_reader, const std::string& source_id,
+    PromotionCatchUpPolicy policy) {
+    auto applied_seq = [&applier] {
+        const uint64_t expected = applier.GetExpectedSequenceId();
+        return expected > 0 ? expected - 1 : 0;
+    };
+    std::unique_ptr<OpLogBatchStandbyReader> local_reader;
+    OpLogBatchStandbyReader* reader = source_reader;
+    if (reader == nullptr) {
+        local_reader = std::make_unique<OpLogBatchStandbyReader>(
+            cluster_id_, backend, applier, source_id);
+        reader = local_reader.get();
+    }
     const auto initial_retry_delay =
         std::chrono::milliseconds(std::max(config_.oplog_poll_interval_ms, 1));
     const auto max_retry_delay =
         std::max(initial_retry_delay, std::chrono::milliseconds(1000));
-
-    for (auto& [source_id, replica] : sources_) {
-        OpLogBatchStandbyReader* reader = replica.reader.get();
-        std::unique_ptr<OpLogBatchStandbyReader> local_reader;
-        if (reader == nullptr) {
-            local_reader = std::make_unique<OpLogBatchStandbyReader>(
-                cluster_id_, backend, *replica.applier, source_id);
-            reader = local_reader.get();
+    const auto no_progress_timeout =
+        std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
+    const auto legacy_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    auto last_progress = std::chrono::steady_clock::now();
+    auto retry_delay = initial_retry_delay;
+    auto wait_to_retry = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        const auto deadline =
+            policy == PromotionCatchUpPolicy::kLegacyTotalDeadline
+                ? legacy_deadline
+                : last_progress + no_progress_timeout;
+        if (now >= deadline) {
+            return false;
         }
-
-        auto retry_delay = initial_retry_delay;
-        auto wait_to_retry = [&] {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                return false;
-            }
-            std::this_thread::sleep_for(std::min(
-                retry_delay,
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - now)));
-            retry_delay = std::min(retry_delay * 2, max_retry_delay);
-            return true;
-        };
-        for (;;) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+        std::this_thread::sleep_for(std::min(
+            retry_delay, std::chrono::duration_cast<std::chrono::milliseconds>(
+                             deadline - now)));
+        retry_delay = std::min(retry_delay * 2, max_retry_delay);
+        return true;
+    };
+    for (;;) {
+        if (policy == PromotionCatchUpPolicy::kLegacyTotalDeadline &&
+            std::chrono::steady_clock::now() >= legacy_deadline) {
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        }
+        const uint64_t expected_before =
+            applier.GetExpectedSequenceId();
+        const auto cursor_before = reader->GetLastAppliedDurablePrefix();
+        auto result = reader->PollOnce();
+        const uint64_t expected_after = applier.GetExpectedSequenceId();
+        const auto cursor_after = reader->GetLastAppliedDurablePrefix();
+        const bool made_progress =
+            expected_after > expected_before || cursor_after != cursor_before;
+        if (made_progress) {
+            last_progress = std::chrono::steady_clock::now();
+            retry_delay = initial_retry_delay;
+        } else if (policy == PromotionCatchUpPolicy::kLegacyTotalDeadline &&
+                   result.error == ErrorCode::OK) {
+            retry_delay = initial_retry_delay;
+        }
+        if (result.error != ErrorCode::OK) {
+            if (result.disposition !=
+                    OpLogBatchStandbyPollDisposition::RETRYABLE ||
+                !wait_to_retry()) {
                 return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
             }
-            auto result = reader->PollOnce();
-            if (result.error != ErrorCode::OK) {
-                if (result.disposition !=
-                        OpLogBatchStandbyPollDisposition::RETRYABLE ||
-                    !wait_to_retry()) {
-                    return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
-                }
-                continue;
-            }
-            retry_delay = initial_retry_delay;
-            if (!result.durable_prefix_present) {
-                break;  // Source has no OpLog yet.
-            }
-            const uint64_t expected = replica.applier->GetExpectedSequenceId();
-            const uint64_t source_applied = expected > 0 ? expected - 1 : 0;
-            if (source_applied >= result.durable_prefix.last_seq) {
-                break;  // This source is caught up.
-            }
+            continue;
+        }
+        if (!result.durable_prefix_present) {
+            return applied_seq() == 0
+                       ? ErrorCode::OK
+                       : ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        }
+        if (applied_seq() >=
+            result.durable_prefix.last_seq) {
+            return ErrorCode::OK;
+        }
+        if (!made_progress && !wait_to_retry()) {
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         }
     }
+}
+
+void HotStandbyService::MarkAppliedCursorForRestart() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!metadata_store_ || !oplog_applier_) {
+        return;
+    }
+    const uint64_t applied_seq = GetLocalLastAppliedSequenceIdLocked();
+    std::optional<DurablePrefix> cursor =
+        batch_standby_reader_
+            ? batch_standby_reader_->GetLastAppliedDurablePrefix()
+            : batch_snapshot_baseline_;
+    if (!cursor || cursor->last_seq != applied_seq || applied_seq == 0) {
+        return;
+    }
+    batch_snapshot_baseline_ = *cursor;
+    preserved_segments_ = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+    {
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_ = *cursor;
+    }
+    preserve_promotion_baseline_ = true;
+    LOG(INFO) << "Preserving standby cursor across restart, applied_seq="
+              << applied_seq << ", batch_id=" << cursor->batch_id;
+}
+
+ErrorCode HotStandbyService::PreservePromotionBaseline(
+    std::unique_ptr<StandbyMetadataStore> metadata_store,
+    DurablePrefix applied_cursor, ViewVersionId producer_view_version,
+    std::vector<StandbySegmentInfo> segments) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const StandbyState state = GetState();
+    if (state != StandbyState::STOPPED && state != StandbyState::FAILED) {
+        LOG(ERROR) << "Cannot preserve promotion cursor from state "
+                   << StandbyStateToString(state);
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (!metadata_store || applied_cursor.last_seq == 0) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    metadata_store_ = std::move(metadata_store);
+    batch_snapshot_baseline_ = applied_cursor;
+    batch_snapshot_producer_view_version_ = producer_view_version;
+    preserved_segments_ = std::move(segments);
+    {
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_ = applied_cursor;
+    }
+    applied_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
+    primary_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
+    preserve_promotion_baseline_ = true;
+    LOG(INFO) << "Reinstalled detached promotion baseline, applied_seq="
+              << applied_cursor.last_seq
+              << ", batch_id=" << applied_cursor.batch_id;
     return ErrorCode::OK;
 }
 
@@ -694,9 +788,15 @@ ErrorCode HotStandbyService::Promote() {
 
     LOG(INFO) << "Promoting Standby to Primary. Applied seq_id: "
               << current_applied_seq_id << ", lag: " << status.lag_entries
-              << " entries" << ", state: " << StandbyStateToString(GetState());
+              << " entries"
+              << ", state: " << StandbyStateToString(GetState());
 
-    auto internal_err = PromoteLockedInternal(current_applied_seq_id);
+    auto internal_err = PreparePromotionLocked(
+        current_applied_seq_id, PromotionCatchUpPolicy::kLegacyTotalDeadline);
+    if (internal_err != ErrorCode::OK) {
+        return internal_err;
+    }
+    internal_err = CompletePromotionLocked();
     if (internal_err != ErrorCode::OK) {
         return internal_err;
     }
@@ -713,11 +813,16 @@ ErrorCode HotStandbyService::Promote() {
     return ErrorCode::OK;
 }
 
-ErrorCode HotStandbyService::PromoteLockedInternal(
-    uint64_t current_applied_seq_id) {
+ErrorCode HotStandbyService::PreparePromotionLocked(
+    uint64_t current_applied_seq_id, PromotionCatchUpPolicy policy) {
+    NotifySnapshotPromotion();
     StopReplicationLoop();
+    if (recovering_.load(std::memory_order_acquire)) {
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+    }
     ErrorCode catch_up_err =
-        FinalCatchUpForPromotionLocked(current_applied_seq_id);
+        FinalCatchUpForPromotionLocked(current_applied_seq_id, policy);
     if (catch_up_err != ErrorCode::OK) {
         state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
         return catch_up_err;
@@ -727,10 +832,15 @@ ErrorCode HotStandbyService::PromoteLockedInternal(
     applied_seq_id_.store(latest_applied_seq_id, std::memory_order_release);
     primary_seq_id_.store(latest_applied_seq_id, std::memory_order_release);
 
+    return ErrorCode::OK;
+}
+
+ErrorCode HotStandbyService::CompletePromotionLocked() {
     auto promotion_success =
         state_machine_.ProcessEvent(StandbyEvent::PROMOTION_SUCCESS);
     if (!promotion_success.allowed) {
         LOG(ERROR) << "Cannot finish promotion: " << promotion_success.reason;
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -760,7 +870,12 @@ ErrorCode HotStandbyService::PromoteAndExportSnapshot(StandbySnapshot& out) {
               << " entries"
               << ", state: " << StandbyStateToString(GetState());
 
-    auto internal_err = PromoteLockedInternal(current_applied_seq_id);
+    auto internal_err = PreparePromotionLocked(
+        current_applied_seq_id, PromotionCatchUpPolicy::kLegacyTotalDeadline);
+    if (internal_err != ErrorCode::OK) {
+        return internal_err;
+    }
+    internal_err = CompletePromotionLocked();
     if (internal_err != ErrorCode::OK) {
         return internal_err;
     }
@@ -770,11 +885,16 @@ ErrorCode HotStandbyService::PromoteAndExportSnapshot(StandbySnapshot& out) {
     out.oplog_sequence_id = latest_applied_seq_id;
     if (metadata_store_) {
         metadata_store_->Snapshot(out.objects);
+        out.weight_metadata = metadata_store_->SnapshotWeightMetadata();
+        out.object_storage = metadata_store_->SnapshotObjectReplicas();
     } else {
         out.objects.clear();
+        out.weight_metadata = WeightMetadataSnapshot{};
+        out.object_storage = ObjectReplicaSnapshot{};
     }
-    CollectSegmentsLocked(out.segments);
-    CollectVSegmentPartitions(out.vsegment_partitions);
+    out.segments = CollectSegmentsLocked();
+    out.vsegment_partitions.emplace();
+    CollectVSegmentPartitions(*out.vsegment_partitions);
 
     lock.unlock();
     Stop();
@@ -788,6 +908,87 @@ ErrorCode HotStandbyService::PromoteAndExportSnapshot(StandbySnapshot& out) {
     return ErrorCode::OK;
 }
 
+bool HotStandbyService::IsBatchOpLogSnapshotMode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_.enable_oplog_following &&
+           batch_oplog_snapshot_provider_ != nullptr &&
+           batch_standby_reader_ != nullptr;
+}
+
+tl::expected<BatchOpLogPromotionHandoff, ErrorCode>
+HotStandbyService::PromoteAndDetachBatchOpLogStore() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!batch_oplog_snapshot_provider_ || !config_.enable_oplog_following ||
+        !batch_standby_reader_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (!IsReadyForPromotion()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    auto transition = state_machine_.ProcessEvent(StandbyEvent::PROMOTE);
+    if (!transition.allowed) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    const uint64_t current_applied_seq_id = GetSyncStatus().applied_seq_id;
+    ErrorCode err = PreparePromotionLocked(
+        current_applied_seq_id, PromotionCatchUpPolicy::kBoundedNoProgress);
+    if (err != ErrorCode::OK) {
+        return tl::make_unexpected(err);
+    }
+
+    const uint64_t latest_applied_seq_id =
+        GetLocalLastAppliedSequenceIdLocked();
+    auto applied_cursor =
+        batch_standby_reader_
+            ? batch_standby_reader_->GetLastAppliedDurablePrefix()
+            : std::nullopt;
+    if (!applied_cursor && latest_applied_seq_id == 0 && metadata_store_ &&
+        metadata_store_->GetKeyCount() == 0) {
+        applied_cursor = DurablePrefix{};
+    }
+    if (!metadata_store_ || !applied_cursor ||
+        applied_cursor->last_seq != latest_applied_seq_id) {
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    }
+
+    ReplicaID max_replica_id = 0;
+    if (!metadata_store_->ValidateReplicaIds(max_replica_id)) {
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    ViewVersionId producer_view_version = batch_snapshot_producer_view_version_;
+    ViewVersionId current_producer_view = 0;
+    if (batch_standby_reader_->ReadProducerView(current_producer_view) ==
+        ErrorCode::OK) {
+        producer_view_version = current_producer_view;
+    }
+
+    auto segments = oplog_applier_->GetSegmentRegistry().GetAllSegments();
+    err = CompletePromotionLocked();
+    if (err != ErrorCode::OK) {
+        return tl::make_unexpected(err);
+    }
+
+    BatchOpLogPromotionHandoff handoff{
+        .metadata_store = std::move(metadata_store_),
+        .segments = std::move(segments),
+        .applied_cursor = *applied_cursor,
+        .producer_view_version = producer_view_version,
+        .max_replica_id = max_replica_id,
+    };
+    CollectVSegmentPartitions(handoff.vsegment_partitions);
+    batch_standby_reader_.reset();
+    oplog_applier_.reset();
+
+    lock.unlock();
+    Stop();
+    return handoff;
+}
+
 size_t HotStandbyService::GetMetadataCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return metadata_store_ ? metadata_store_->GetKeyCount() : 0;
@@ -795,6 +996,8 @@ size_t HotStandbyService::GetMetadataCount() const {
 
 uint64_t HotStandbyService::GetLatestAppliedSequenceId() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    // With several sources the single-source applier is an unused shell;
+    // the helper reports the furthest source instead.
     return GetLocalLastAppliedSequenceIdLocked();
 }
 
@@ -815,51 +1018,280 @@ bool HotStandbyService::ExportStandbySnapshot(StandbySnapshot& out) const {
         return false;
     }
 
-    // Get applied sequence ID (max across per-source appliers)
+    // Get applied sequence ID (inline to avoid recursive mutex lock)
     out.oplog_sequence_id = GetLocalLastAppliedSequenceIdLocked();
 
     // Export object metadata
     if (metadata_store_) {
         metadata_store_->Snapshot(out.objects);
+        out.weight_metadata = metadata_store_->SnapshotWeightMetadata();
+        out.object_storage = metadata_store_->SnapshotObjectReplicas();
     } else {
         out.objects.clear();
+        out.weight_metadata = WeightMetadataSnapshot{};
+        out.object_storage = ObjectReplicaSnapshot{};
     }
 
-    // Export segments merged across per-source appliers
-    CollectSegmentsLocked(out.segments);
-    CollectVSegmentPartitions(out.vsegment_partitions);
+    // Export segments from the applier registries (Patch B)
+    out.segments = CollectSegmentsLocked();
+    out.vsegment_partitions.emplace();
+    CollectVSegmentPartitions(*out.vsegment_partitions);
 
     return true;
 }
 
-bool HotStandbyService::ApplyVSegmentState(const OpLogEntry& entry) {
-    std::lock_guard<std::mutex> lock(vsegment_mutex_);
-    std::string detail;
-    const auto error = vsegment::ApplyVSegmentStateEntry(entry, vsegment_partitions_, &detail);
-    if (error != ErrorCode::OK)
-        LOG(ERROR) << "Failed to replay vsegment state: " << detail;
-    return error == ErrorCode::OK;
+std::optional<BatchOpLogSnapshotCapture>
+HotStandbyService::BeginBatchOpLogSnapshotCapture() {
+    std::unique_lock<std::mutex> service_lock(mutex_);
+    auto state = snapshot_capture_state_;
+    std::unique_lock<std::mutex> capture_lock(state->mutex);
+    if (!IsRunning() || recovering_.load(std::memory_order_acquire) ||
+        !batch_standby_reader_ || state->requested || state->active) {
+        return std::nullopt;
+    }
+
+    ++state->generation;
+    state->requested = true;
+    service_lock.unlock();
+    replication_loop_cv_.notify_all();
+    state->cv.wait(capture_lock, [&state] { return !state->requested; });
+    if (!ready_snapshot_capture_ || !state->active) {
+        return std::nullopt;
+    }
+
+    auto capture = std::move(*ready_snapshot_capture_);
+    ready_snapshot_capture_.reset();
+    return capture;
 }
 
-void HotStandbyService::CollectVSegmentPartitions(
-    std::vector<vsegment::PartitionVSegmentSnapshot>& out) const {
-    std::lock_guard<std::mutex> lock(vsegment_mutex_);
-    out.clear();
-    out.reserve(vsegment_partitions_.size());
-    for (const auto& [partition_id, state] : vsegment_partitions_) {
-        (void)partition_id;
-        out.push_back(state);
+bool HotStandbyService::CopyNextBatchOpLogSnapshotChunk(
+    size_t count, BatchOpLogSnapshotCapture& capture,
+    std::vector<StandbyObjectEntry>& out) {
+    auto state = snapshot_capture_state_;
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (capture.lease_state_ != state || !state->active ||
+        capture.generation_ != state->generation || !metadata_store_) {
+        out.clear();
+        return false;
+    }
+    return metadata_store_->CopyNextSnapshotChunk(count, capture.cursor_, out);
+}
+
+void HotStandbyService::EndBatchOpLogSnapshotCapture(
+    BatchOpLogSnapshotCapture& capture) {
+    if (capture.lease_state_ == snapshot_capture_state_) {
+        capture.Release();
+        SnapshotLifecycleCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(
+                snapshot_lifecycle_callback_mutex_);
+            callback = snapshot_capture_released_callback_;
+        }
+        if (callback) {
+            callback();
+        }
     }
 }
 
-void HotStandbyService::SetSnapshotProvider(
-    std::unique_ptr<SnapshotProvider> provider) {
+void HotStandbyService::HandleSnapshotCaptureRequest(
+    const OpLogBatchStandbyPollResult& result) {
+    auto state = snapshot_capture_state_;
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (!state->requested) {
+        return;
+    }
+
+    const auto pause_start = std::chrono::steady_clock::now();
+    state->requested = false;
+    auto applied_prefix = batch_standby_reader_->GetLastAppliedDurablePrefix();
+    ViewVersionId producer_view_version = 0;
+    const ErrorCode producer_view_error =
+        batch_standby_reader_->ReadProducerView(producer_view_version);
+    const uint64_t expected = oplog_applier_->GetExpectedSequenceId();
+    const bool consistent =
+        result.error == ErrorCode::OK && result.durable_prefix_present &&
+        (producer_view_error == ErrorCode::OK ||
+         producer_view_error == ErrorCode::ETCD_KEY_NOT_EXIST) &&
+        applied_prefix && *applied_prefix == result.durable_prefix &&
+        expected > 0 && expected - 1 == applied_prefix->last_seq;
+    if (consistent && IsRunning() && metadata_store_) {
+        BatchOpLogSnapshotCapture capture(
+            applied_prefix->last_seq, applied_prefix->batch_id,
+            producer_view_version,
+            oplog_applier_->GetSegmentRegistry().GetAllSegments(),
+            metadata_store_->BeginSnapshotTraversal(), state->generation,
+            state);
+        capture.weight_metadata = metadata_store_->SnapshotWeightMetadata();
+        capture.object_storage = metadata_store_->SnapshotObjectReplicas();
+        // Same consistent point: the replication loop is parked here, so no
+        // VSegment record is applied concurrently.
+        CollectVSegmentPartitions(capture.vsegment_partitions);
+        ready_snapshot_capture_ = std::move(capture);
+        state->active = true;
+    }
+    state->cv.notify_all();
+
+    state->cv.wait(lock, [this, &state] {
+        return !state->active ||
+               !replication_loop_running_.load(std::memory_order_acquire);
+    });
+    if (consistent) {
+        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+            metrics.capture_pause_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - pause_start)
+                    .count();
+        });
+    }
+}
+
+void HotStandbyService::CancelSnapshotCapture() {
+    auto state = snapshot_capture_state_;
+    std::optional<BatchOpLogSnapshotCapture> ready_capture;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->requested = false;
+        state->active = false;
+        ready_capture = std::move(ready_snapshot_capture_);
+        ready_snapshot_capture_.reset();
+        state->cv.notify_all();
+    }
+    ready_capture.reset();
+}
+
+void HotStandbyService::SetBatchOpLogSnapshotProvider(
+    std::unique_ptr<BatchOpLogSnapshotProvider> provider) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (provider) {
-        snapshot_provider_ = std::move(provider);
-    } else {
-        snapshot_provider_ = std::make_unique<NoopSnapshotProvider>();
+    batch_oplog_snapshot_provider_ = std::move(provider);
+}
+
+ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
+    HAMetricManager::SnapshotOperationTimer metric_timer(
+        HAMetricManager::SnapshotOperation::Rebootstrap);
+    recovering_.store(true, std::memory_order_release);
+    CancelSnapshotCapture();
+    {
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_.reset();
     }
+    NotifySyncStatus();
+
+    // Stop/promotion can hold mutex_ while joining this worker. Never block
+    // on that mutex once the worker has been asked to stop.
+    auto lock_while_running = [this](std::unique_lock<std::mutex>& lock) {
+        while (replication_loop_running_.load(std::memory_order_acquire)) {
+            if (lock.try_lock()) {
+                return replication_loop_running_.load(
+                    std::memory_order_acquire);
+            }
+            std::unique_lock<std::mutex> wait_lock(replication_loop_mutex_);
+            replication_loop_cv_.wait_for(
+                wait_lock, std::chrono::milliseconds(1),
+                [this] { return !replication_loop_running_.load(); });
+        }
+        return false;
+    };
+    std::shared_ptr<BatchOpLogSnapshotProvider> provider;
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+        if (!lock_while_running(lock)) return ErrorCode::ETCD_CTX_CANCELLED;
+        provider = batch_oplog_snapshot_provider_;
+    }
+    if (!provider) return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+
+    auto metadata = std::make_unique<StandbyMetadataStore>();
+    auto applier = std::make_unique<OpLogApplier>(metadata.get(), cluster_id_);
+    StandbySegmentRegistry registry;
+    auto restored = provider->RestoreBaseline(
+        *metadata, registry, applier.get(), floor, [this] {
+            return !replication_loop_running_.load(std::memory_order_acquire);
+        });
+    if (!restored) return restored.error();
+    // VSegment state is rebuilt alongside the candidate store and swapped in
+    // atomically with it; the live map is untouched if this attempt fails.
+    VSegmentStateMap rebootstrap_vsegments =
+        ToVSegmentStateMap(std::move(restored->vsegment_partitions));
+    applier->SetVSegmentStateHandler([&rebootstrap_vsegments](
+                                         const OpLogEntry& entry) {
+        std::string detail;
+        const ErrorCode error = vsegment::ApplyVSegmentStateEntry(
+            entry, rebootstrap_vsegments, &detail);
+        if (error != ErrorCode::OK) {
+            LOG(ERROR) << "Rebootstrap rejected vsegment record seq="
+                       << entry.sequence_id << ": " << detail;
+        }
+        return error == ErrorCode::OK;
+    });
+    auto reader = std::make_unique<OpLogBatchStandbyReader>(
+        cluster_id_, *batch_standby_kv_backend_, *applier);
+    const DurablePrefix baseline{.batch_id = restored->last_applied_batch_id,
+                                 .last_seq = restored->last_applied_seq};
+    auto err = reader->SetBaselineCursor(baseline);
+    if (err != ErrorCode::OK) return err;
+    // Recheck the floor and durable suffix after restoring the candidate.
+    OpLogBatchStandbyPollResult poll;
+    do {
+        if (!replication_loop_running_.load(std::memory_order_acquire)) {
+            return ErrorCode::ETCD_CTX_CANCELLED;
+        }
+        poll = reader->PollOnce();
+        if (poll.error != ErrorCode::OK) return poll.error;
+    } while (poll.durable_prefix_present &&
+             applier->GetExpectedSequenceId() - 1 <
+                 poll.durable_prefix.last_seq);
+    auto cursor = reader->GetLastAppliedDurablePrefix();
+    if (!poll.durable_prefix_present || !cursor ||
+        *cursor != poll.durable_prefix ||
+        cursor->last_seq < applied_seq_id_.load()) {
+        return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+    }
+    TestFailPoint::Wait("standby_rebootstrap_before_swap");
+    uint64_t current_floor = 0;
+    OpLogBatchStorage storage(cluster_id_, *batch_standby_kv_backend_);
+    err = storage.ReadCompactionFloor(current_floor);
+    if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST)
+        return err;
+    if (err == ErrorCode::OK) {
+        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+            metrics.compaction_floor =
+                std::max(metrics.compaction_floor, current_floor);
+        });
+    }
+    if (err == ErrorCode::OK &&
+        restored->last_included_batch_id < current_floor) {
+        return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+    }
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    if (!lock_while_running(lock) || !IsRunning()) {
+        return ErrorCode::ETCD_CTX_CANCELLED;
+    }
+    // Swapping preserves old state until all replacement references exist.
+    // Locals destroy the old reader before its applier and metadata store.
+    metadata_store_.swap(metadata);
+    oplog_applier_.swap(applier);
+    batch_standby_reader_.swap(reader);
+    {
+        std::lock_guard<std::mutex> vsegment_lock(vsegment_mutex_);
+        vsegment_partitions_ = std::move(rebootstrap_vsegments);
+    }
+    // The swapped-in applier still points at the local map; rebind it.
+    InstallVSegmentHandler(*oplog_applier_);
+    batch_snapshot_baseline_ = *cursor;
+    batch_snapshot_producer_view_version_ = restored->producer_view_version;
+    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        metrics.applied_batch = batch_snapshot_baseline_->batch_id;
+    });
+    {
+        std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_ = *cursor;
+    }
+    applied_seq_id_.store(cursor->last_seq);
+    primary_seq_id_.store(cursor->last_seq);
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
+        static_cast<int64_t>(cursor->last_seq));
+    last_error_.store(ErrorCode::OK);
+    recovering_.store(false, std::memory_order_release);
+    return metric_timer.Success(ErrorCode::OK);
 }
 
 void HotStandbyService::ReplicationLoop() {
@@ -875,6 +1307,7 @@ void HotStandbyService::ReplicationLoop() {
         std::max(retry_base, std::chrono::milliseconds(5000));
     auto retry_delay = retry_base;
     std::optional<std::chrono::steady_clock::time_point> retry_started;
+    uint64_t recovery_floor = 0;
 
     auto wait_for_next_poll = [this](std::chrono::milliseconds delay) {
         std::unique_lock<std::mutex> lock(replication_loop_mutex_);
@@ -890,19 +1323,56 @@ void HotStandbyService::ReplicationLoop() {
             continue;
         }
 
-        // Poll each replay source independently. Sources own disjoint slot
-        // ranges and independent OpLog sequence spaces, so aggregate applied
-        // and primary sequence IDs as the max across all sources.
-        bool retry_backoff = false;
-        bool fatal = false;
-        for (auto& [source_id, replica] : sources_) {
-            if (!replica.reader) {
-                continue;
+        if (recovering_.load(std::memory_order_acquire)) {
+            const auto error = RebootstrapBatchOpLog(recovery_floor);
+            last_error_.store(error, std::memory_order_release);
+            NotifySyncStatus();
+            if (error != ErrorCode::OK) {
+                wait_for_next_poll(retry_delay);
+                retry_delay = std::min(retry_delay * 2, max_retry_delay);
+            } else {
+                retry_started.reset();
+                retry_delay = retry_base;
             }
+            continue;
+        }
 
+        if (batch_standby_reader_) {
             const uint64_t expected_before =
-                replica.applier->GetExpectedSequenceId();
-            auto result = replica.reader->PollOnce();
+                oplog_applier_->GetExpectedSequenceId();
+            auto result = batch_standby_reader_->PollOnce();
+            if (result.durable_prefix_present ||
+                result.disposition ==
+                    OpLogBatchStandbyPollDisposition::REBOOTSTRAP_REQUIRED) {
+                const auto applied =
+                    batch_standby_reader_->GetLastAppliedDurablePrefix();
+                HAMetricManager::instance().update_snapshot_runtime(
+                    [&](auto& metrics) {
+                        metrics.applied_batch = applied ? applied->batch_id : 0;
+                        if (result.durable_prefix_present)
+                            metrics.durable_batch =
+                                std::max(metrics.durable_batch,
+                                         result.durable_prefix.batch_id);
+                        metrics.compaction_floor = std::max(
+                            metrics.compaction_floor, result.compaction_floor);
+                        if (applied &&
+                            applied->batch_id >=
+                                metrics.catch_up_target_batch &&
+                            !IsSequenceOlder(
+                                applied->last_seq,
+                                metrics.catch_up_target_sequence)) {
+                            metrics.catch_up_target_batch = 0;
+                            metrics.catch_up_target_sequence = 0;
+                        }
+                    });
+            }
+            {
+                std::lock_guard<std::mutex> cursor_lock(
+                    batch_snapshot_cursor_mutex_);
+                last_applied_batch_snapshot_prefix_ =
+                    batch_standby_reader_->GetLastAppliedDurablePrefix();
+            }
+            HandleSnapshotCaptureRequest(result);
             if (result.durable_prefix_present) {
                 const uint64_t current_primary = primary_seq_id_.load();
                 if (result.durable_prefix.last_seq > current_primary) {
@@ -911,15 +1381,75 @@ void HotStandbyService::ReplicationLoop() {
             }
 
             const uint64_t expected_after =
-                replica.applier->GetExpectedSequenceId();
+                oplog_applier_->GetExpectedSequenceId();
             if (expected_after > 0) {
-                const uint64_t applied = expected_after - 1;
-                if (applied > applied_seq_id_.load()) {
-                    applied_seq_id_.store(applied);
-                }
+                applied_seq_id_.store(expected_after - 1);
             }
-
             if (result.error != ErrorCode::OK) {
+                last_error_.store(result.error, std::memory_order_release);
+                const bool made_progress = expected_after > expected_before;
+                if (result.disposition ==
+                    OpLogBatchStandbyPollDisposition::REBOOTSTRAP_REQUIRED) {
+                    recovery_floor = result.compaction_floor;
+                    recovering_.store(true, std::memory_order_release);
+                    continue;
+                }
+                if (result.disposition ==
+                    OpLogBatchStandbyPollDisposition::RETRYABLE) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!retry_started || made_progress) {
+                        retry_started = now;
+                        retry_delay = retry_base;
+                    }
+                    if (now - *retry_started < retry_limit) {
+                        LOG(WARNING)
+                            << "Transient batch-record standby poll failure, "
+                            << "retrying in " << retry_delay.count()
+                            << " ms, err=" << static_cast<int>(result.error);
+                        NotifySyncStatus();
+                        wait_for_next_poll(retry_delay);
+                        retry_delay =
+                            std::min(retry_delay * 2, max_retry_delay);
+                        continue;
+                    }
+                    LOG(ERROR)
+                        << "Batch-record standby retry timeout after "
+                        << config_.batch_oplog_retry_timeout_sec
+                        << " seconds, err=" << static_cast<int>(result.error);
+                } else {
+                    LOG(ERROR) << "Fatal batch-record standby poll failure, "
+                               << "err=" << static_cast<int>(result.error);
+                }
+                state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+                replication_loop_cv_.notify_all();
+                break;
+            }
+            retry_started.reset();
+            retry_delay = retry_base;
+            last_error_.store(ErrorCode::OK, std::memory_order_release);
+        } else if (multi_source_) {
+            // Partitioned streams (SP930 multi-submaster): poll every source
+            // independently; sources own disjoint slots and independent
+            // sequence spaces, so applied/primary report the maximum.
+            bool retry_backoff = false;
+            bool fatal = false;
+            for (auto& [source_id, replica] : sources_) {
+                const uint64_t expected_before =
+                    replica.applier->GetExpectedSequenceId();
+                auto result = replica.reader->PollOnce();
+                if (result.durable_prefix_present &&
+                    result.durable_prefix.last_seq > primary_seq_id_.load()) {
+                    primary_seq_id_.store(result.durable_prefix.last_seq);
+                }
+                const uint64_t expected_after =
+                    replica.applier->GetExpectedSequenceId();
+                if (expected_after > 0 &&
+                    expected_after - 1 > applied_seq_id_.load()) {
+                    applied_seq_id_.store(expected_after - 1);
+                }
+                if (result.error == ErrorCode::OK) {
+                    continue;
+                }
                 last_error_.store(result.error, std::memory_order_release);
                 const bool made_progress = expected_after > expected_before;
                 if (result.disposition ==
@@ -935,19 +1465,16 @@ void HotStandbyService::ReplicationLoop() {
                             << "for source=" << source_id << ", retrying in "
                             << retry_delay.count()
                             << " ms, err=" << static_cast<int>(result.error);
-                        NotifySyncStatus();
-                        wait_for_next_poll(retry_delay);
-                        retry_delay =
-                            std::min(retry_delay * 2, max_retry_delay);
                         retry_backoff = true;
                         break;
                     }
-                    LOG(ERROR)
-                        << "Batch-record standby retry timeout after "
-                        << config_.batch_oplog_retry_timeout_sec
-                        << " seconds for source=" << source_id
-                        << ", err=" << static_cast<int>(result.error);
+                    LOG(ERROR) << "Batch-record standby retry timeout after "
+                               << config_.batch_oplog_retry_timeout_sec
+                               << " seconds for source=" << source_id
+                               << ", err=" << static_cast<int>(result.error);
                 } else {
+                    // No snapshots/compaction for partitioned streams, so a
+                    // rebootstrap request is fatal here as well.
                     LOG(ERROR) << "Fatal batch-record standby poll failure "
                                << "for source=" << source_id
                                << ", err=" << static_cast<int>(result.error);
@@ -955,19 +1482,29 @@ void HotStandbyService::ReplicationLoop() {
                 fatal = true;
                 break;
             }
-
+            if (retry_backoff) {
+                NotifySyncStatus();
+                wait_for_next_poll(retry_delay);
+                retry_delay = std::min(retry_delay * 2, max_retry_delay);
+                continue;
+            }
+            if (fatal) {
+                state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+                replication_loop_cv_.notify_all();
+                break;
+            }
             retry_started.reset();
             retry_delay = retry_base;
             last_error_.store(ErrorCode::OK, std::memory_order_release);
         }
 
-        if (retry_backoff) {
-            continue;
-        }
-        if (fatal) {
-            state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
-            replication_loop_cv_.notify_all();
-            break;
+        // Update applied_seq_id from OpLogApplier
+        if (oplog_applier_ && !multi_source_) {
+            uint64_t expected = oplog_applier_->GetExpectedSequenceId();
+            uint64_t current_applied = (expected > 0) ? (expected - 1) : 0;
+            if (current_applied > 0) {
+                applied_seq_id_.store(current_applied);
+            }
         }
 
         const uint64_t applied_seq_id = applied_seq_id_.load();
@@ -983,6 +1520,9 @@ void HotStandbyService::ReplicationLoop() {
             std::chrono::milliseconds(config_.oplog_poll_interval_ms));
     }
 
+    replication_loop_running_.store(false, std::memory_order_release);
+    CancelSnapshotCapture();
+    replication_loop_cv_.notify_all();
     LOG(INFO) << "Replication loop stopped";
 }
 
@@ -1021,6 +1561,105 @@ void HotStandbyService::VerificationLoop() {
     }
 
     LOG(INFO) << "Verification loop stopped";
+}
+
+
+ErrorCode HotStandbyService::UpdateSources(
+    const std::vector<ha::MasterSource>& sources,
+    const std::string& oplog_endpoints, const std::string& cluster_id) {
+    // Rebind only when the set of source master_ids changes.
+    bool running = false;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running = IsRunning();
+        if (running) {
+            std::set<std::string> old_ids;
+            std::set<std::string> new_ids;
+            for (const auto& source : config_.sources) {
+                old_ids.insert(source.master_id);
+            }
+            for (const auto& source : sources) {
+                new_ids.insert(source.master_id);
+            }
+            changed = config_.sources.size() != sources.size() ||
+                      old_ids != new_ids;
+        }
+    }
+    if (!running) {
+        return Start(sources, oplog_endpoints, cluster_id);
+    }
+    if (!changed) {
+        return ErrorCode::OK;
+    }
+    // metadata_store_ survives Stop(); the restarted run replays on top of
+    // the already materialized metadata.
+    LOG(INFO) << "HotStandbyService rebinding replay sources: "
+              << config_.sources.size() << " -> " << sources.size();
+    Stop();
+    return Start(sources, oplog_endpoints, cluster_id);
+}
+
+void HotStandbyService::InstallVSegmentHandler(OpLogApplier& applier) {
+    applier.SetVSegmentStateHandler(
+        [this](const OpLogEntry& entry) { return ApplyVSegmentState(entry); });
+}
+
+bool HotStandbyService::ApplyVSegmentState(const OpLogEntry& entry) {
+    std::lock_guard<std::mutex> lock(vsegment_mutex_);
+    std::string detail;
+    const ErrorCode error =
+        vsegment::ApplyVSegmentStateEntry(entry, vsegment_partitions_, &detail);
+    if (error != ErrorCode::OK) {
+        LOG(ERROR) << "Standby rejected vsegment record seq="
+                   << entry.sequence_id << ": " << detail;
+    }
+    return error == ErrorCode::OK;
+}
+
+void HotStandbyService::ResetVSegmentPartitions(
+    std::vector<vsegment::PartitionVSegmentSnapshot> partitions) {
+    auto states = ToVSegmentStateMap(std::move(partitions));
+    std::lock_guard<std::mutex> lock(vsegment_mutex_);
+    vsegment_partitions_ = std::move(states);
+}
+
+void HotStandbyService::CollectVSegmentPartitions(
+    std::vector<vsegment::PartitionVSegmentSnapshot>& out) const {
+    std::lock_guard<std::mutex> lock(vsegment_mutex_);
+    std::map<std::string, const vsegment::PartitionVSegmentSnapshot*> ordered;
+    for (const auto& [id, state] : vsegment_partitions_) {
+        ordered.emplace(id, &state);
+    }
+    out.clear();
+    out.reserve(ordered.size());
+    for (const auto& [id, state] : ordered) {
+        out.push_back(*state);
+    }
+}
+
+std::vector<StandbySegmentInfo> HotStandbyService::CollectSegmentsLocked()
+    const {
+    if (!multi_source_) {
+        return oplog_applier_
+                   ? oplog_applier_->GetSegmentRegistry().GetAllSegments()
+                   : std::vector<StandbySegmentInfo>{};
+    }
+    // Merge per-source registries, deduplicating by transport_endpoint
+    // (segment identity in StandbySegmentRegistry).
+    std::map<std::string, StandbySegmentInfo> by_endpoint;
+    for (const auto& [source_id, replica] : sources_) {
+        for (const auto& segment :
+             replica.applier->GetSegmentRegistry().GetAllSegments()) {
+            by_endpoint[segment.transport_endpoint] = segment;
+        }
+    }
+    std::vector<StandbySegmentInfo> out;
+    out.reserve(by_endpoint.size());
+    for (auto& [endpoint, segment] : by_endpoint) {
+        out.push_back(std::move(segment));
+    }
+    return out;
 }
 
 }  // namespace mooncake

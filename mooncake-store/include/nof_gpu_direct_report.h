@@ -18,16 +18,28 @@
 #include <memory>
 #include <string>
 
+#include "nof/nvmeof_initiator.h"  // NofBufferInfo (SPDK-free)
+
 namespace mooncake {
 
 /// NoF GPU Direct 是否可用（USE_NOF_GPU_DIRECT + CUDA provider 可用）。
 /// 仅在 USE_NOF_URMA 构建中有定义。
 bool NofGpuDirectAvailable();
 
+/// Whether this build can register a whole buffer pool per endpoint
+/// (HAVE_SPDK_URMA_WHOLE_POOL). Registration itself goes through
+/// NVMeoFInitiator::RegisterMemoryForEndpoint; the caller must drain I/O and
+/// release the returned token before unregistering/freeing the buffer.
 bool NofWholePoolRegistrationAvailable();
-// Caller must drain I/O, release this token, then unregister/free the buffer.
-std::shared_ptr<void> RegisterNofMemoryPool(const std::string& endpoint,
-                                           void* buffer, size_t size);
+
+/// GPU Direct acceptance counters, recorded by the NoF submitter. Only the
+/// kCuda / kHost classifications are counted (see NofGpuDirectStats).
+void RecordNofIoSubmitted(const NofBufferInfo& buffer, bool write,
+                          uint64_t bytes);
+void RecordNofIoCompleted(const NofBufferInfo& buffer, bool success,
+                          bool write, uint64_t bytes);
+void RecordNofIoAborted(const NofBufferInfo& buffer, bool write,
+                        uint64_t count);
 
 struct NofGpuIoStats {
     uint64_t submitted = 0;

@@ -11,8 +11,8 @@
 #include <optional>
 #include <ostream>
 #include <queue>
-#include <set>
 #include <stack>
+#include <unordered_set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,18 +20,11 @@
 #include "transfer_engine.h"
 #include "types.h"
 #include "replica.h"
-#include "vsegment/vsegment_transfer.h"
-#include "rpc_types.h"
 #include "storage_backend.h"
 #include "client_metric.h"
-#include "operation_options.h"
-#ifdef USE_NOF
-#include "spdk/spdk_wrapper.h"
-#endif
-// Modified By Yida (v3): GPU Direct 内存识别结果随 task 传递
-#ifdef USE_NOF_URMA
-#include "spdk/nof_memory_domain.h"
-#endif
+#include "nof/nvmeof_initiator.h"
+#include "rpc_types.h"
+#include "vsegment/vsegment_transfer.h"
 
 namespace mooncake {
 
@@ -46,13 +39,113 @@ enum class TransferStrategy {
     SPDK_NVMF = 4  // Spdk nvmf operation
 };
 
-// Per-object NoF timing, captured for sampled high-frequency traces or while
-// the opt-in all-task slow-path trace is enabled.
-// The first three phases form a non-overlapping decomposition of total_us:
-// queue_to_first_submit_us + first_to_last_submit_us +
-// last_submit_to_complete_us ~= total_us.  Completion timings overlap the
-// submit span because completions may arrive while later sub-I/Os are still
-// being admitted to the qpair.
+enum class OffloadBufferAccess {
+    kTransferEngine,
+    kLocalAddress,
+};
+
+enum class TransferIntent : int {
+    kUnspecified = transfer_intent_values::kUnspecified,
+    kForegroundGet = transfer_intent_values::kForegroundGet,
+    kBackgroundPrefetch = transfer_intent_values::kBackgroundPrefetch,
+    kMigration = transfer_intent_values::kMigration,
+};
+
+inline std::optional<TransferIntent> TransferIntentFromInt(int intent) {
+    switch (intent) {
+        case transfer_intent_values::kUnspecified:
+            return TransferIntent::kUnspecified;
+        case transfer_intent_values::kForegroundGet:
+            return TransferIntent::kForegroundGet;
+        case transfer_intent_values::kBackgroundPrefetch:
+            return TransferIntent::kBackgroundPrefetch;
+        case transfer_intent_values::kMigration:
+            return TransferIntent::kMigration;
+        default:
+            return std::nullopt;
+    }
+}
+
+/**
+ * @brief Stream operator for TransferStrategy
+ */
+inline std::ostream& operator<<(std::ostream& os,
+                                const TransferStrategy& strategy) noexcept {
+    switch (strategy) {
+        case TransferStrategy::LOCAL_MEMCPY:
+            return os << "LOCAL_MEMCPY";
+        case TransferStrategy::TRANSFER_ENGINE:
+            return os << "TRANSFER_ENGINE";
+        case TransferStrategy::SPDK_NVMF:
+            return os << "SPDK_NVMF";
+        case TransferStrategy::FILE_READ:
+            return os << "FILE_READ";
+        case TransferStrategy::EMPTY:
+            return os << "EMPTY";
+        default:
+            return os << "UNKNOWN";
+    }
+}
+
+// Per-slice record for the UB/transfer-engine path.  All timestamps are
+// CLOCK_REALTIME nanoseconds stamped by the TE (Slice::ts at post,
+// Slice::done_ts at completion processing, TransferTask::submit_ts at
+// submit entry).  wire_ns = done_ts - post_ts includes the CQE poll
+// pickup latency; the URMA completion record itself carries no hardware
+// timestamp.
+struct UbSliceTiming {
+    uint64_t offset = 0;  // byte offset within the request buffer
+    uint64_t bytes = 0;
+    std::string peer_nic_path;  // dst "ip:port@device" (TENT: seg<id>/dev<id>)
+    int64_t post_ts = 0;
+    int64_t done_ts = 0;
+    // TENT prepare sub-phase timestamps (steady-clock ns, same domain as the
+    // TENT transfer stamps). All zero on the classic path.
+    uint64_t queued_ns = 0;
+    uint64_t dequeued_ns = 0;
+    uint64_t route_ready_ns = 0;
+    uint64_t path_selected_ns = 0;
+    uint64_t segments_ready_ns = 0;
+    uint64_t post_returned_ns = 0;
+    uint32_t attempt = 0;
+    uint32_t defer_count = 0;
+};
+
+// Batch-level aggregate for the UB/transfer-engine path.  Valid only after
+// the future completes; the store-side polling thread fills it at the
+// terminal-state point (check_task_status) before setting the result.
+struct UbTransferTiming {
+    int64_t submit_ts = 0;     // TE submit entry (first task)
+    int64_t first_post_ts = 0; // earliest slice post
+    int64_t last_done_ts = 0;  // latest slice completion
+    int64_t ready_ts = 0;      // result set (future signaled)
+    uint64_t slice_count = 0;
+    uint64_t total_bytes = 0;
+    // Per-slice wire time (done_ts - post_ts) in ns.
+    int64_t wire_max_ns = 0;
+    int64_t wire_min_ns = 0;
+    int64_t wire_sum_ns = 0;
+    // Per-slice records (offset, bytes, peer, timestamps).
+    std::vector<UbSliceTiming> slices;
+};
+
+// TENT-native task timing. Unlike UbTransferTiming this carries the task-level
+// phase stamps so the caller can decompose the thick TENT submit span:
+//   admit      = dispatch_ns - start_ns
+//   queue_prep = first_post_ns - dispatch_ns
+//   wire_span  = terminal_ns - first_post_ns
+//   propagate  = ready_ns - terminal_ns
+// All timestamps are steady-clock nanoseconds (same domain as TENT's own
+// stamps); only differences are meaningful.
+struct TentTransferTiming {
+    int64_t start_ns = 0;       // request submit (runtime TaskInfo)
+    int64_t dispatch_ns = 0;    // initial dispatch (left admission queue)
+    int64_t first_post_ns = 0;  // first slice posted
+    int64_t terminal_ns = 0;    // task terminal state
+    int64_t ready_ns = 0;       // observed by the store (collect time)
+    uint64_t total_bytes = 0;
+    std::vector<UbSliceTiming> slices;
+};
 struct NofTransferTiming {
     int32_t worker_index = -1;
     uint32_t lane = 0;
@@ -87,59 +180,17 @@ struct NofTransferTiming {
     int64_t first_completion_to_complete_us = 0;
     int64_t total_us = 0;
     int64_t complete_to_observe_us = 0;
-    // Absolute steady-clock timestamps make slow tasks orderable on one host
-    // without relying on the asynchronous logger's wall-clock prefix.
-    int64_t queued_mono_ns = 0;
-    int64_t first_submit_mono_ns = 0;
-    int64_t last_submit_mono_ns = 0;
-    int64_t completed_mono_ns = 0;
     // The slowest sub-I/O splits aggregate drain into an initiator polling
-    // gap versus a downstream completion gap. CID/LBA allow target-side
-    // correlation when corresponding target tracing is enabled.
+    // gap versus a downstream completion gap.
     int64_t max_sub_io_latency_us = 0;
     uint32_t max_sub_io_index = 0;
     uint16_t max_sub_io_cid = 0;
-    uint64_t max_sub_io_lba = 0;
-    uint32_t max_sub_io_blocks = 0;
-    int64_t max_sub_io_submit_mono_ns = 0;
-    int64_t max_sub_io_complete_mono_ns = 0;
     int64_t max_completion_gap_us = 0;
-    int64_t max_completion_gap_begin_mono_ns = 0;
-    int64_t max_completion_gap_end_mono_ns = 0;
     int64_t max_poll_return_gap_us = 0;
-    int64_t max_poll_return_gap_begin_mono_ns = 0;
-    int64_t max_poll_return_gap_end_mono_ns = 0;
     uint64_t poll_calls_during_task = 0;
     uint64_t empty_polls_during_task = 0;
     uint64_t polled_completions_during_task = 0;
 };
-
-#ifdef USE_NOF
-// Zero disables the opt-in all-task slow-path trace. Kept as a function so
-// the submitter and client-side observer share one parsed value.
-int64_t GetSpdkNofSlowTraceThresholdUs();
-#endif
-
-/**
- * @brief Stream operator for TransferStrategy
- */
-inline std::ostream& operator<<(std::ostream& os,
-                                const TransferStrategy& strategy) noexcept {
-    switch (strategy) {
-        case TransferStrategy::LOCAL_MEMCPY:
-            return os << "LOCAL_MEMCPY";
-        case TransferStrategy::TRANSFER_ENGINE:
-            return os << "TRANSFER_ENGINE";
-        case TransferStrategy::SPDK_NVMF:
-            return os << "SPDK_NVMF";
-        case TransferStrategy::FILE_READ:
-            return os << "FILE_READ";
-        case TransferStrategy::EMPTY:
-            return os << "EMPTY";
-        default:
-            return os << "UNKNOWN";
-    }
-}
 
 /**
  * @brief Abstract base class for operation state management
@@ -185,18 +236,29 @@ class OperationState {
      */
     virtual void wait_for_completion() = 0;
 
-    // Available only for sampled SPDK NoF operations after completion.
+    // Available only for sampled NoF operations after completion.
     virtual std::optional<NofTransferTiming> nof_timing() const {
         return std::nullopt;
     }
 
+    // Per-batch UB transfer-engine timing.  Valid after completion.
+    virtual std::optional<UbTransferTiming> ub_timing() const {
+        return std::nullopt;
+    }
+
+    // Per-batch TENT task timing. Valid after completion (TENT engine only).
+    virtual std::optional<TentTransferTiming> tent_timing() const {
+        return std::nullopt;
+    }
+
+    /** Trace id of the request that created this operation (0 = none). */
     uint64_t trace_id() const { return trace_id_; }
 
    protected:
+    const uint64_t trace_id_ = 0;
     std::optional<ErrorCode> result_ = std::nullopt;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
-    uint64_t trace_id_ = 0;
 };
 
 /**
@@ -246,12 +308,12 @@ class MemcpyOperationState : public OperationState {
 };
 
 /**
- * @brief Operation state for local memcpy transfers
+ * @brief Operation state for NoF (NVMe-oF) transfers
  */
-class SpdkNofOperationState : public OperationState {
+class NofOperationState : public OperationState {
    public:
-    explicit SpdkNofOperationState(uint64_t trace_id = 0,
-                                   bool track_timing = false)
+    explicit NofOperationState(uint64_t trace_id = 0,
+                               bool track_timing = false)
         : OperationState(trace_id), track_timing_(track_timing) {}
 
     bool is_completed() override {
@@ -261,7 +323,12 @@ class SpdkNofOperationState : public OperationState {
 
     void set_completed(
         ErrorCode error_code,
-        std::optional<NofTransferTiming> timing = std::nullopt) {
+        std::optional<NofTransferTiming> timing) {
+        set_completed(error_code, std::string(), std::move(timing));
+    }
+
+    void set_completed(ErrorCode error_code, std::string error_detail,
+                       std::optional<NofTransferTiming> timing) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             assert(!result_.has_value());
@@ -271,8 +338,26 @@ class SpdkNofOperationState : public OperationState {
                 completed_at_ = std::chrono::steady_clock::now();
             }
             result_.emplace(error_code);
+            error_detail_ = std::move(error_detail);
         }
         cv_.notify_all();
+    }
+
+    void set_completed(ErrorCode error_code, std::string error_detail = "") {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            assert(!result_.has_value());
+            result_.emplace(error_code);
+            error_detail_ = std::move(error_detail);
+        }
+        cv_.notify_all();
+    }
+
+    // Data-plane error detail (sc/sct/status string), empty on success.
+    // Surfaced to logs today; available here for future API plumbing.
+    [[nodiscard]] std::string error_detail() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_detail_;
     }
 
     void wait_for_completion() override {
@@ -303,6 +388,7 @@ class SpdkNofOperationState : public OperationState {
     bool track_timing_ = false;
     std::unique_ptr<NofTransferTiming> timing_;
     std::chrono::steady_clock::time_point completed_at_{};
+    std::string error_detail_;
 };
 
 class FilereadOperationState : public OperationState {
@@ -337,17 +423,46 @@ class FilereadOperationState : public OperationState {
 /**
  * @brief Operation state for transfer engine operations
  */
+/**
+ * @brief Store-side timing of one transfer engine batch.
+ *
+ * Attached only to batches of at least MC_TRANSFER_TRACE_MIN_BYTES bytes.
+ */
+struct TransferEngineTrace {
+    uint64_t trace_id = 0;
+    uint64_t bytes = 0;
+    size_t requests = 0;
+    bool is_read = false;
+    bool is_tent = false;
+    int64_t open_segment_us = 0;
+    int64_t alloc_batch_us = 0;
+    int64_t build_requests_us = 0;
+    int64_t engine_submit_us = 0;
+    int64_t prepare_requests_us = 0;
+    int64_t state_create_us = 0;
+    std::chrono::steady_clock::time_point submit_start;
+    std::chrono::steady_clock::time_point submit_end;
+    std::chrono::steady_clock::time_point wait_start;
+    std::chrono::steady_clock::time_point observed_done;
+    std::chrono::steady_clock::time_point trace_log_end;
+    uint64_t polls = 0;
+};
+
 class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size, uint64_t trace_id = 0)
+                                 size_t batch_size, uint64_t trace_id = 0,
+                                 bool collect_timing = false)
         : OperationState(trace_id),
           engine_(engine),
+          tent_engine_(engine.getTentEngine().get()),
           batch_id_(batch_id),
           batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+          start_ts_(getCurrentTimeInMilli()),
+          collect_timing_(collect_timing) {}
 
-    ~TransferEngineOperationState() { engine_.freeBatchID(batch_id_); }
+    ~TransferEngineOperationState();
+    void log_wait_return();
 
     bool is_completed() override;
 
@@ -355,6 +470,19 @@ class TransferEngineOperationState : public OperationState {
 
     TransferStrategy get_strategy() const override {
         return TransferStrategy::TRANSFER_ENGINE;
+    }
+
+    std::optional<UbTransferTiming> ub_timing() const override {
+        return ub_timing_;
+    }
+
+    std::optional<TentTransferTiming> tent_timing() const override {
+        return tent_timing_;
+    }
+
+    // Must be called before the state is shared with any waiter.
+    void set_trace(std::unique_ptr<TransferEngineTrace> trace) {
+        trace_ = std::move(trace);
     }
 
    private:
@@ -367,10 +495,21 @@ class TransferEngineOperationState : public OperationState {
 
     void set_result_internal(ErrorCode error_code);
 
+    void collect_ub_timing();
+    void collect_tent_timing();
+    void log_trace(ErrorCode error_code) const;
+
     TransferEngine& engine_;
+    mooncake::tent::TransferEngine* tent_engine_;
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    // Diagnostic slice-timing collection decision, sampled once at submit
+    // time from the request trace id (same switch as hifreq logs).
+    const bool collect_timing_;
+    std::optional<UbTransferTiming> ub_timing_;
+    std::optional<TentTransferTiming> tent_timing_;
+    std::unique_ptr<TransferEngineTrace> trace_;
 };
 
 /**
@@ -408,17 +547,62 @@ class TransferFuture {
      */
     ErrorCode get();
 
-    // Returns per-object NoF phase timings after get()/wait() completes.
-    std::optional<NofTransferTiming> nofTiming() const;
-
     /**
      * @brief Get the transfer strategy used by this operation
      * @return TransferStrategy enum value
      */
     TransferStrategy strategy() const;
 
+    /**
+     * @brief Per-task NoF timing, available only for sampled operations
+     * after completion (empty for every other strategy)
+     */
+    std::optional<NofTransferTiming> nofTiming() const;
+
+    // Returns per-batch UB transfer-engine timing after get()/wait()
+    // completes.  Contains submit/post/completion timestamps, per-slice
+    // wire-time aggregates and per-slice records (offset, bytes, peer).
+    std::optional<UbTransferTiming> ubTiming() const;
+    std::optional<TentTransferTiming> tentTiming() const;
+
+    /**
+     * @brief Create another future that observes the same operation
+     *
+     * Used when one submitted batch carries several keys, so each key can
+     * wait on it independently.
+     */
+    TransferFuture share() const { return TransferFuture(state_); }
+
    private:
     std::shared_ptr<OperationState> state_;
+};
+
+/// Scatter transfer operation returned by
+/// TransferSubmitter::submitNativeScatter().
+///
+/// Thread safety: NOT thread-safe. Only one thread may call wait(),
+/// waitFor(), or destroy this object at a time. The caller that received
+/// the operation from submitNativeScatter() owns it for its entire lifetime.
+class StoreScatterTransferOperation {
+   public:
+    StoreScatterTransferOperation(StoreScatterTransferOperation&&) noexcept;
+    StoreScatterTransferOperation& operator=(
+        StoreScatterTransferOperation&&) noexcept;
+    ~StoreScatterTransferOperation();
+
+    StoreScatterTransferOperation(const StoreScatterTransferOperation&) =
+        delete;
+    StoreScatterTransferOperation& operator=(
+        const StoreScatterTransferOperation&) = delete;
+
+    Status wait();
+    Status waitFor(std::chrono::nanoseconds timeout);
+
+   private:
+    class Impl;
+    explicit StoreScatterTransferOperation(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+    friend class TransferSubmitter;
 };
 
 /**
@@ -444,7 +628,7 @@ struct MemcpyTask {
     size_t queued_ahead = 0;
 
     MemcpyTask(std::vector<MemcpyOperation> ops,
-               std::shared_ptr<MemcpyOperationState> s, uint64_t trace)
+               std::shared_ptr<MemcpyOperationState> s, uint64_t trace = 0)
         : operations(std::move(ops)),
           state(std::move(s)),
           trace_id(trace),
@@ -485,19 +669,27 @@ class MemcpyWorkerPool {
     std::atomic<bool> shutdown_;
 };
 
-#ifdef USE_NOF
-// struct SpdkNofSubTask;
-struct SpdkNofQos;
+struct NofQos;
+struct NofMetric;
 
-struct SpdkNofTaskTiming {
-    std::chrono::steady_clock::time_point worker_dequeued_at;
-    std::chrono::steady_clock::time_point qos_enqueued_at;
-    std::chrono::steady_clock::time_point qos_head_at;
-    std::chrono::steady_clock::time_point first_submit_at;
-    std::chrono::steady_clock::time_point last_submit_at;
-    std::chrono::steady_clock::time_point first_completion_at;
-    std::chrono::steady_clock::time_point previous_completion_at;
-    std::chrono::steady_clock::time_point credit_wait_started_at;
+/**
+ * @brief Per-task NoF timing state, allocated only for sampled tasks.
+ *
+ * Filled in by the NoF worker that owns the task; published to the
+ * operation state as an NofTransferTiming snapshot once the task completes.
+ */
+struct NofTaskTiming {
+    // Time points
+    std::chrono::steady_clock::time_point worker_dequeued_at{};
+    std::chrono::steady_clock::time_point qos_enqueued_at{};
+    std::chrono::steady_clock::time_point qos_head_at{};
+    std::chrono::steady_clock::time_point first_submit_at{};
+    std::chrono::steady_clock::time_point last_submit_at{};
+    std::chrono::steady_clock::time_point first_completion_at{};
+    std::chrono::steady_clock::time_point previous_completion_at{};
+    std::chrono::steady_clock::time_point credit_wait_started_at{};
+
+    // Aggregated measurements
     uint64_t lane_task_sequence = 0;
     uint64_t poll_calls_at_first_submit = 0;
     uint64_t empty_polls_at_first_submit = 0;
@@ -505,25 +697,13 @@ struct SpdkNofTaskTiming {
     int64_t max_sub_io_latency_us = 0;
     uint32_t max_sub_io_index = 0;
     uint16_t max_sub_io_cid = 0;
-    uint64_t max_sub_io_lba = 0;
-    uint32_t max_sub_io_blocks = 0;
-    int64_t max_sub_io_submit_mono_ns = 0;
-    int64_t max_sub_io_complete_mono_ns = 0;
     int64_t max_completion_gap_us = 0;
-    int64_t max_completion_gap_begin_mono_ns = 0;
-    int64_t max_completion_gap_end_mono_ns = 0;
     int64_t max_poll_return_gap_us = 0;
-    int64_t max_poll_return_gap_begin_mono_ns = 0;
-    int64_t max_poll_return_gap_end_mono_ns = 0;
-    uint64_t qos_full_pending_at_enqueue_us = 0;
-    uint64_t qos_partial_pending_at_enqueue_us = 0;
-    uint64_t qos_zero_pending_at_enqueue_us = 0;
     int64_t credit_wait_us = 0;
+    int64_t first_credit_wait_us = 0;
     int64_t qos_fifo_full_wait_us = 0;
     int64_t qos_fifo_partial_wait_us = 0;
     int64_t qos_fifo_zero_wait_us = 0;
-    // Snapshot of credit_wait_us taken when the first submit succeeds.
-    int64_t first_credit_wait_us = 0;
     bool credit_wait_active = false;
     uint32_t qos_tasks_ahead_at_enqueue = 0;
     uint32_t submitted_sub_io_count = 0;
@@ -531,137 +711,126 @@ struct SpdkNofTaskTiming {
 };
 
 /**
- * @brief Spdk nvmf operation descriptor
+ * @brief NoF operation descriptor (byte-oriented, opaque handle)
  */
-struct SpdkNofTask {
-    nof_seg_handle* seg_handle;
-    nof_io_lane* io_lane;
-    uint32_t io_lane_index;
+struct NofTask {
+    NofSegmentHandle* seg_handle;
     void* ptr;
-    uint64_t lba;
-    uint32_t lba_count;
-    int remaining_lba;
+    uint64_t byte_offset;
+    uint64_t byte_length;
+    uint64_t remaining_bytes;
     int outstanding_sub_io;
-    int op;   // kSpdkNofOpRead or kSpdkNofOpWrite
+    NofIOOp op;
     int idx;  // subop idx
-    int worker_index;
     bool failed;
     bool on_chain;
-    bool first_sub_io_submitted;
-    std::chrono::steady_clock::time_point queued_at;
-    std::shared_ptr<SpdkNofOperationState> state;
-    std::unique_ptr<SpdkNofTaskTiming> timing;
-    int64_t* io_count;
-    SpdkNofQos* nof_qos;
-    SpdkNofTask* nxt;
-    std::set<SpdkNofTask*>* live_registry = nullptr;
-// Modified By Yida (v3): buffer 类型识别结果（每个 task 解析一次，
-// 所有 sub_task 共用）；host 时 type=kHost、domain 可能为 system domain
-#ifdef USE_NOF_URMA
+    std::shared_ptr<NofOperationState> state;
+    // First failure's error detail (sc/sct/status string); written only on
+    // the failure path, empty in steady state — zero hot-path cost.
+    std::string error_detail;
+    // Shared ownership of the worker's outstanding-I/O counter (formerly a
+    // raw pointer to a worker-thread stack variable).
+    std::shared_ptr<std::atomic<int64_t>> io_count;
+    NofQos* nof_qos;
+    NofTask* nxt;
+    // Optional metrics sink; wired by TransferSubmitter, nullptr when the
+    // client has no metrics.
+    NofMetric* metric = nullptr;
+    // Lane count of the task's segment, captured at dispatch. The QoS
+    // inflight budget is split across lanes so a multi-lane segment keeps
+    // the single-lane total.
+    uint32_t lane_count = 1;
+    // Set once the state has been completed. A failing sub-I/O can finish a
+    // task that is still queued at the QoS head; the head is popped later,
+    // so completion must be idempotent.
+    bool completed = false;
+    // Buffer classification for GPU Direct, resolved once per task.
     NofBufferInfo buffer_info;
-#endif
+    // Arrival time at the worker pool's dispatch queue.
+    std::chrono::steady_clock::time_point queued_at;
+    // Round-robin lane index picked at dispatch (diagnostic only).
+    uint32_t lane_index = 0;
+    // Owning NoF worker index (diagnostic only).
+    int worker_index = -1;
+    // First sub-I/O was admitted to the qpair.
+    bool first_sub_io_submitted = false;
+    // Populated only when the operation state samples this trace.
+    std::unique_ptr<NofTaskTiming> timing;
 
-    SpdkNofTask(nof_seg_handle* handle, void* buf, uint64_t off, uint32_t len,
-                int op_code, std::shared_ptr<SpdkNofOperationState> s)
+    NofTask(NofSegmentHandle* handle, void* buf, uint64_t byte_off,
+            uint64_t byte_len, NofIOOp op_code,
+            std::shared_ptr<NofOperationState> s)
         : seg_handle(handle),
-          io_lane(nullptr),
-          io_lane_index(0),
           ptr(buf),
-          lba(off),
-          lba_count(len),
-          remaining_lba(lba_count),
+          byte_offset(byte_off),
+          byte_length(byte_len),
+          remaining_bytes(byte_len),
           outstanding_sub_io(0),
           op(op_code),
           idx(0),
-          worker_index(-1),
           failed(false),
           on_chain(false),
-          first_sub_io_submitted(false),
-          queued_at(std::chrono::steady_clock::now()),
           state(std::move(s)),
-          timing(state && state->track_timing()
-                     ? std::make_unique<SpdkNofTaskTiming>()
-                     : nullptr),
           io_count(nullptr),
           nof_qos(nullptr),
-          nxt(nullptr) {}
+          nxt(nullptr),
+          queued_at(std::chrono::steady_clock::now()),
+          timing(state && state->track_timing()
+                     ? std::make_unique<NofTaskTiming>()
+                     : nullptr) {}
 };
 
-struct SpdkNofSubTask {
-    SpdkNofTask* task;
-    int submit_lba_count;
-    std::stack<SpdkNofSubTask*>* sub_task_pool;
-    bool track_latency = false;
+struct NofSubTask {
+    // Embedded adaptor keeps the steady-state submit/completion path free of
+    // per-sub-IO heap allocation.
+    NofIOAdaptor adaptor;
+    NofTask* task;
+    uint32_t submit_bytes;
+    std::stack<NofSubTask*>* sub_task_pool;
+    // Sub-I/O sequence within the task, and its submit time; populated only
+    // for tasks whose timing is sampled.
     uint32_t sub_io_index = 0;
-    uint64_t submit_lba = 0;
-    std::chrono::steady_clock::time_point submitted_at;
-// Modified By Yida (v3): ext I/O 选项。必须是成员而非栈变量——SPDK 要求
-// 在 I/O 完成前保持有效；host 路径不使用（io_opts 以 nullptr 提交）。
-#ifdef USE_NOF_URMA
-    spdk_nvme_ns_cmd_ext_io_opts io_opts{};
-#endif
+    std::chrono::steady_clock::time_point submitted_at{};
 };
 
-constexpr int kDefaultSpdkNofSubmitChunkBytes = (1 << 17);    // 128k
-constexpr int kDefaultSpdkNofInflightBytesLimit = (1 << 25);  // 32M
-struct SpdkNofQos {
-    int inflight_blocks[kSpdkNofOpNum];
-    int blocks_per_chunk;
-    int inflight_blocks_limit;
-    int next_op = 0;
-    SpdkNofTask* head[kSpdkNofOpNum];
-    SpdkNofTask* tail[kSpdkNofOpNum];
-    bool poisoned = false;
-    uint64_t submit_attempts = 0;
-    uint64_t submit_successes = 0;
-    uint64_t submit_eagain = 0;
-    uint64_t submit_enomem = 0;
-    uint64_t submit_backpressure_retries = 0;
-    uint64_t submit_backpressure_events = 0;
-    uint64_t submit_backpressure_recoveries = 0;
-    uint64_t submit_backpressure_wait_us = 0;
-    bool submit_backpressured = false;
-    std::chrono::steady_clock::time_point submit_backpressure_started;
-    uint64_t submit_fatal_errors = 0;
-    uint64_t submit_other_errors = 0;
-    uint64_t completion_successes = 0;
-    uint64_t completion_errors = 0;
-    uint64_t completion_latency_samples = 0;
-    uint64_t completion_latency_us = 0;
-    uint64_t max_completion_latency_us = 0;
+constexpr int kDefaultNofSubmitChunkBytes = (1 << 17);    // 128k
+constexpr int kDefaultNofInflightBytesLimit = (1 << 25);  // 32M
+
+struct NofQos {
+    // Block size cached at QoS creation; the poll loop does not re-query it.
+    const uint32_t block_size;
+    const int blocks_per_chunk;
+    const int inflight_blocks_limit;
+    int inflight_blocks[static_cast<size_t>(NofIOOp::kNum)];
+    NofTask* head[static_cast<size_t>(NofIOOp::kNum)];
+    NofTask* tail[static_cast<size_t>(NofIOOp::kNum)];
+    // Tasks with sub-I/O in flight on this lane. When the lane is isolated
+    // their remaining callbacks never run, so they are failed from here.
+    std::unordered_set<NofTask*> live;
+    // Lane isolated: queued and in-flight tasks were failed; no more submits.
+    bool dead = false;
+    // Last submit-from-idle or completion on this lane. With I/O in flight
+    // and no progress for MC_NOF_IO_TIMEOUT_MS the lane is isolated.
+    std::chrono::steady_clock::time_point last_progress{};
+    // Per-lane sequence numbers and poll counters backing the NoF timing
+    // breakdown logs (diagnostic only).
+    uint64_t enqueued_task_sequence = 0;
+    uint64_t completed_task_sequence = 0;
     uint64_t poll_calls = 0;
     uint64_t empty_polls = 0;
     uint64_t polled_completions = 0;
-    uint64_t first_submit_count = 0;
-    uint64_t first_submit_wait_us = 0;
-    uint32_t sampled_timing_tasks = 0;
-    uint64_t occupancy_total_us = 0;
-    uint64_t occupancy_active_us = 0;
-    uint64_t inflight_idle_us = 0;
-    uint64_t inflight_partial_us = 0;
-    uint64_t inflight_full_us = 0;
-    uint64_t inflight_zero_with_pending_us = 0;
-    uint64_t inflight_partial_with_pending_us = 0;
-    uint64_t inflight_full_with_pending_us = 0;
-    std::chrono::steady_clock::time_point last_occupancy_update =
-        std::chrono::steady_clock::now();
-    int max_inflight_blocks = 0;
-    uint64_t enqueued_task_sequence = 0;
-    uint64_t completed_task_sequence = 0;
-    std::chrono::steady_clock::time_point last_poll_return_at =
-        std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point last_progress =
-        std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_poll_return_at{};
 
-    explicit SpdkNofQos(uint32_t block_size, size_t lane_count);
+    // lane_count splits the inflight budget across a segment's lanes.
+    explicit NofQos(uint32_t bs, uint32_t lane_count = 1);
 
     bool Empty() const {
-        return (head[kSpdkNofOpRead] == nullptr &&
-                head[kSpdkNofOpWrite] == nullptr);
+        return (head[static_cast<size_t>(NofIOOp::kRead)] == nullptr &&
+                head[static_cast<size_t>(NofIOOp::kWrite)] == nullptr);
     }
 
-    void PushTask(SpdkNofTask* task) {
-        int op = task->op;
+    void PushTask(NofTask* task) {
+        size_t op = static_cast<size_t>(task->op);
         if (head[op] == nullptr) {
             head[op] = task;
             tail[op] = task;
@@ -671,61 +840,53 @@ struct SpdkNofQos {
         }
     }
 
-    void PopTask(int op) {
-        if (head[op]) {
-            head[op] = head[op]->nxt;
+    void PopTask(NofIOOp op) {
+        size_t i = static_cast<size_t>(op);
+        if (head[i]) {
+            head[i] = head[i]->nxt;
         }
     }
 };
 
-/**
- * @brief Thread pool for asynchronous spdk nvmf operations
- *
- * This class manages multiple worker thread that executes spdk nvmf operations
- * asynchronously.
- */
-constexpr int kDefaultSpdkNofWorkers = 4;
-class SpdkNofWorkerPool {
+constexpr int kDefaultNofWorkers = 4;
+class NofWorkerPool {
    public:
-    // Clients in one process share the dispatcher because SpdkWrapper shares
-    // the underlying namespace qpairs. The first client selects its NUMA node.
-    static std::shared_ptr<SpdkNofWorkerPool> Acquire(int numa_socket_id = 0);
+    explicit NofWorkerPool(std::shared_ptr<NVMeoFInitiator> initiator,
+                           int numa_socket_id = 0);
+    ~NofWorkerPool();
 
-    explicit SpdkNofWorkerPool(int numa_socket_id = 0);
-    ~SpdkNofWorkerPool();
+    NofWorkerPool(const NofWorkerPool&) = delete;
+    NofWorkerPool& operator=(const NofWorkerPool&) = delete;
+    NofWorkerPool(NofWorkerPool&&) = delete;
+    NofWorkerPool& operator=(NofWorkerPool&&) = delete;
 
-    // Non-copyable, non-movable
-    SpdkNofWorkerPool(const SpdkNofWorkerPool&) = delete;
-    SpdkNofWorkerPool& operator=(const SpdkNofWorkerPool&) = delete;
-    SpdkNofWorkerPool(SpdkNofWorkerPool&&) = delete;
-    SpdkNofWorkerPool& operator=(SpdkNofWorkerPool&&) = delete;
-
-    /**
-     * @brief Submit a spdk nvmf task for async execution
-     * @param task The spdk nvmf task to execute
-     */
-    void submitTask(SpdkNofTask task);
+    void submitTask(NofTask task);
 
    private:
-    struct SegmentLaneBinding {
-        std::vector<int> worker_indices;
-        uint64_t next_lane = 0;
-    };
-
     void workerThread(int work_idx);
 
+    std::shared_ptr<NVMeoFInitiator> initiator_;
     int worker_count_;
     int numa_socket_id_;
     std::vector<std::thread> workers_;
-    std::unique_ptr<std::queue<SpdkNofTask>[]> task_queue_;
+    std::unique_ptr<std::queue<NofTask>[]> task_queue_;
     std::unique_ptr<std::mutex[]> queue_mutex_;
     std::unique_ptr<std::condition_variable[]> queue_cv_;
     std::atomic<bool> shutdown_;
+    // Picks a healthy lane of `segment` round-robin (nullptr when none),
+    // reports the segment's lane count, and optionally the round-robin
+    // index of the chosen lane (diagnostic only). Caller holds seg_mutex_.
+    NofSegmentHandle* PickLaneLocked(NofSegmentHandle* segment,
+                                     uint32_t* lane_count,
+                                     uint32_t* lane_index = nullptr);
+
     std::mutex seg_mutex_;
     int seg_num = 0;
-    std::map<nof_seg_handle*, SegmentLaneBinding> seg_to_workers_;
+    // Keyed by lane handle: each lane is polled by exactly one worker.
+    std::map<NofSegmentHandle*, int> seg_to_worker_;
+    // Per segment (lane 0 handle): next lane for round-robin dispatch.
+    std::map<NofSegmentHandle*, uint64_t> seg_next_lane_;
 };
-#endif
 
 /**
  * @brief Fileread task for async execution
@@ -739,7 +900,7 @@ struct FilereadTask {
 
     FilereadTask(const std::string& path, size_t size,
                  const std::vector<Slice>& slices_ref,
-                 std::shared_ptr<FilereadOperationState> s, uint64_t trace)
+                 std::shared_ptr<FilereadOperationState> s, uint64_t trace = 0)
         : file_path(path),
           object_size(size),
           slices(slices_ref),
@@ -771,6 +932,8 @@ class FilereadWorkerPool {
     void submitTask(FilereadTask task);
 
    private:
+    friend class FilereadWorkerPoolTestPeer;
+
     void workerThread();
 
     std::vector<std::thread> workers_;
@@ -790,11 +953,12 @@ class FilereadWorkerPool {
  */
 class TransferSubmitter {
    public:
-    explicit TransferSubmitter(TransferEngine& engine,
-                               std::shared_ptr<StorageBackend>& backend,
-                               const std::string& local_hostname,
-                               TransferMetric* transfer_metric = nullptr,
-                               int numa_socket_id = 0);
+    explicit TransferSubmitter(
+        TransferEngine& engine, std::shared_ptr<StorageBackend>& backend,
+        const std::string& local_hostname,
+        TransferMetric* transfer_metric = nullptr, int numa_socket_id = 0,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
+        NofMetric* nof_metric = nullptr);
 
     /**
      * @brief Submit an asynchronous transfer operation
@@ -809,11 +973,10 @@ class TransferSubmitter {
      * @return TransferFuture representing the async operation, or nullopt on
      * failure
      */
-    std::optional<TransferFuture> submit(const Replica::Descriptor& replica,
-                                         std::vector<Slice>& slices,
-                                         TransferRequest::OpCode op_code,
-                                         void* ptr = nullptr, size_t size = 0,
-                                         const OperationOptions& options = {});
+    std::optional<TransferFuture> submit(
+        const Replica::Descriptor& replica, std::vector<Slice>& slices,
+        TransferRequest::OpCode op_code, void* ptr = nullptr, size_t size = 0,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     /**
      * @brief Submit a range read: read [src_offset, src_offset+size) from
@@ -821,14 +984,27 @@ class TransferSubmitter {
      */
     std::optional<TransferFuture> submitRangeRead(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
-        uint64_t src_offset);
+        uint64_t src_offset,
+        TransferIntent intent = TransferIntent::kUnspecified);
+
+    std::optional<TransferFuture> submitRangeWrite(
+        const Replica::Descriptor& replica, std::vector<Slice>& slices,
+        uint64_t dst_offset,
+        TransferIntent intent = TransferIntent::kUnspecified);
+
+    TransferEngine::ScatterTransferOperation submitScatter(
+        const std::vector<TransferEngine::ScatterTransferRange>& transfers);
+    StoreScatterTransferOperation submitNativeScatter(
+        const std::vector<TransferEngine::ScatterTransferRange>& transfers,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     // Co-located memory replicas are combined into one MemcpyTask when local
     // memcpy is enabled. Mixed or remote batches use TransferEngine.
     std::optional<TransferFuture> submit_batch(
         const std::vector<Replica::Descriptor>& replicas,
         std::vector<std::vector<Slice>>& all_slices,
-        TransferRequest::OpCode op_code, const OperationOptions& options = {});
+        TransferRequest::OpCode op_code,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     std::optional<TransferFuture> submitVSegment(
         const vsegment::VSegmentTransferPlan& plan,
@@ -839,7 +1015,9 @@ class TransferSubmitter {
         const std::vector<std::string>& keys,
         const std::vector<uint64_t>& pointers,
         const std::unordered_map<std::string, std::vector<Slice>>&
-            batched_slices);
+            batched_slices,
+        OffloadBufferAccess buffer_access,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     // Push counterpart of submit_batch_get_offload_object, run on the data
     // owner. WRITEs each key's on-disk blob (staged in the owner's local
@@ -850,6 +1028,8 @@ class TransferSubmitter {
         const std::vector<std::string>& keys,
         const std::vector<uint64_t>& src_pointers,
         const std::vector<std::vector<OffloadDstSlice>>& dst_slices);
+
+    [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are
@@ -865,18 +1045,20 @@ class TransferSubmitter {
 
    private:
     TransferEngine& engine_;
+    mooncake::tent::TransferEngine* tent_engine_ = nullptr;
     // Cached at construction: the local transport endpoint never changes for
     // the lifetime of the TransferSubmitter, so we avoid calling
     // engine_.getLocalIpAndPort() (which allocates a string) on every transfer.
     const std::string local_endpoint_;
     std::unique_ptr<MemcpyWorkerPool> memcpy_pool_;
-#ifdef USE_NOF
-    std::shared_ptr<SpdkNofWorkerPool> spdk_nvmf_pool_;
-#endif
+    std::shared_ptr<NVMeoFInitiator> nof_initiator_;
+    NofMetric* nof_metric_ = nullptr;
+    std::unique_ptr<NofWorkerPool> nof_pool_;
     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
     bool memcpy_enabled_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
+
     /**
      * @brief Select the optimal transfer strategy
      */
@@ -884,38 +1066,36 @@ class TransferSubmitter {
                                     const std::vector<Slice>& slices) const;
 
     /**
-     * @brief Check if all handles refer to local segments
-     */
-    bool isLocalTransfer(const AllocatedBuffer::Descriptor& handle) const;
-
-    /**
      * @brief Validate transfer parameters
      */
     bool validateTransferParams(const AllocatedBuffer::Descriptor& handle,
                                 const std::vector<Slice>& slices) const;
 
+    void appendMemcpyOperations(const AllocatedBuffer::Descriptor& handle,
+                                const std::vector<Slice>& slices,
+                                TransferRequest::OpCode op_code,
+                                uint64_t buffer_offset,
+                                std::vector<MemcpyOperation>& operations);
+
     /**
-     * @brief Build and submit a memcpy operation
+     * @brief Submit memcpy operation asynchronously
      */
     std::optional<TransferFuture> submitMemcpyOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
         uint64_t src_offset = 0);
 
-    /**
-     * @brief Execute host-only copies inline or enqueue accelerator copies
-     */
+    // Host-only copies may run inline (MC_STORE_MEMCPY_INLINE); accelerator
+    // copies are queued on the memcpy pool.
     std::optional<TransferFuture> submitMemcpyOperations(
-        std::vector<MemcpyOperation> operations, uint64_t trace_id);
+        std::vector<MemcpyOperation> operations, uint64_t trace_id = 0);
 
-#ifdef USE_NOF
     /**
-     * @brief Submit SPDK NVMe-oF operation asynchronously
+     * @brief Submit NoF (NVMe-oF) operation asynchronously
      */
-    std::optional<TransferFuture> submitSpdkNofOperation(
+    std::optional<TransferFuture> submitNofOperation(
         const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
         const TransferRequest::OpCode op_code);
-#endif
 
     /**
      * @brief Submit transfer engine operation asynchronously
@@ -924,12 +1104,18 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitTransferEngineOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
-        uint64_t src_offset = 0, const OperationOptions& options = {});
+        uint64_t src_offset = 0,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     std::optional<TransferFuture> submitMemoryReadOperation(
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
-        const OperationOptions& options = {});
+        TransferIntent intent = TransferIntent::kUnspecified);
+
+    std::optional<TransferFuture> submitMemoryWriteOperation(
+        const AllocatedBuffer::Descriptor& handle,
+        const std::vector<Slice>& slices, uint64_t dst_offset,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     std::optional<TransferFuture> submitFileReadOperation(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
@@ -943,7 +1129,9 @@ class TransferSubmitter {
 
     std::optional<TransferFuture> submitTransfer(
         std::vector<TransferRequest>& requests,
-        const SchedulingHint& hint = {});
+        TransferIntent intent = TransferIntent::kUnspecified,
+        int64_t open_segment_us = 0, int64_t prepare_requests_us = 0,
+        std::chrono::steady_clock::time_point path_start = {});
 };
 
 }  // namespace mooncake

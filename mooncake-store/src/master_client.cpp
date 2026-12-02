@@ -24,14 +24,15 @@
 
 #include "mooncake_logging.h"
 #include "mutex.h"
+#include "request_timing.h"
 #include "rpc_service.h"
 #include "store_diagnostics.h"
 #include "types.h"
+#include "common/scoped_vlog_timer.h"
 #include "etcd_helper.h"
 #include "cvm/etcd_view_store.h"
 #include "cvm/slot_hash.h"
 #include "partition/kv_hash_map.h"
-#include "utils/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
 
@@ -50,8 +51,7 @@ namespace mooncake {
 
 namespace {
 
-std::optional<uint16_t> ParsePartitionSlot(
-    const std::string& partition_id) {
+std::optional<uint16_t> ParsePartitionSlot(const std::string& partition_id) {
     uint32_t value = 0;
     const char* begin = partition_id.data();
     const char* end = begin + partition_id.size();
@@ -67,10 +67,23 @@ std::optional<uint16_t> ParsePartitionSlot(
 
 template <auto Method>
 struct RpcNameTraits;
+template <>
+struct RpcNameTraits<&store::GatherReadDirectory::Publish> {
+    static constexpr const char* value = "PublishGatherEndpoint";
+};
+template <>
+struct RpcNameTraits<&store::GatherReadDirectory::Resolve> {
+    static constexpr const char* value = "ResolveGatherEndpoint";
+};
 
 template <>
 struct RpcNameTraits<&WrappedMasterService::ExistKey> {
     static constexpr const char* value = "ExistKey";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::ProbeKey> {
+    static constexpr const char* value = "ProbeKey";
 };
 
 template <>
@@ -79,8 +92,23 @@ struct RpcNameTraits<&WrappedMasterService::BatchExistKey> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchProbeKey> {
+    static constexpr const char* value = "BatchProbeKey";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::GetReplicaList> {
     static constexpr const char* value = "GetReplicaList";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::GetReplicaListForAdmin> {
+    static constexpr const char* value = "GetReplicaListForAdmin";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListForAdmin> {
+    static constexpr const char* value = "BatchGetReplicaListForAdmin";
 };
 
 template <>
@@ -333,6 +361,11 @@ struct RpcNameTraits<&WrappedMasterService::PromotionAllocStart> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::RegisterPrefetchTask> {
+    static constexpr const char* value = "RegisterPrefetchTask";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::NotifyPromotionSuccess> {
     static constexpr const char* value = "NotifyPromotionSuccess";
 };
@@ -346,15 +379,27 @@ template <>
 struct RpcNameTraits<&WrappedMasterService::CopyStart> {
     static constexpr const char* value = "CopyStart";
 };
+template <>
+struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyStart> {
+    static constexpr const char* value = "DynamicReplicaCopyStart";
+};
 
 template <>
 struct RpcNameTraits<&WrappedMasterService::CopyEnd> {
     static constexpr const char* value = "CopyEnd";
 };
+template <>
+struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyEnd> {
+    static constexpr const char* value = "DynamicReplicaCopyEnd";
+};
 
 template <>
 struct RpcNameTraits<&WrappedMasterService::CopyRevoke> {
     static constexpr const char* value = "CopyRevoke";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyRevoke> {
+    static constexpr const char* value = "DynamicReplicaCopyRevoke";
 };
 
 template <>
@@ -403,6 +448,11 @@ struct RpcNameTraits<&WrappedMasterService::EvictDiskReplica> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::EvictDiskReplicaIfCurrent> {
+    static constexpr const char* value = "EvictDiskReplicaIfCurrent";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BatchEvictDiskReplica> {
     static constexpr const char* value = "BatchEvictDiskReplica";
 };
@@ -411,6 +461,12 @@ template <>
 struct RpcNameTraits<&WrappedMasterService::PollRemoveAll> {
     static constexpr const char* value = "PollRemoveAll";
 };
+
+#define DEFINE_WEIGHT_RPC_NAME(method)                    \
+    template <>                                           \
+    struct RpcNameTraits<&WrappedMasterService::method> { \
+        static constexpr const char* value = #method;     \
+    }
 
 namespace {
 
@@ -465,9 +521,11 @@ struct RpcPoolCallTiming {
     }
 };
 
-std::ostream& operator<<(std::ostream& output, const RpcPoolCallTiming& timing) {
+std::ostream& operator<<(std::ostream& output,
+                         const RpcPoolCallTiming& timing) {
     const auto us = [](auto begin, auto end) {
-        return std::chrono::duration_cast<std::chrono::microseconds>(end - begin)
+        return std::chrono::duration_cast<std::chrono::microseconds>(end -
+                                                                     begin)
             .count();
     };
     const auto ns = [](auto time) {
@@ -480,9 +538,8 @@ std::ostream& operator<<(std::ostream& output, const RpcPoolCallTiming& timing) 
     output << " phase_timing=pool_callback_v1"
            << " pool_call_us=" << us(timing.begin, timing.pool_return)
            << " pool_acquire_dispatch_us="
-           << (timing.callback_entered
-                   ? us(timing.begin, timing.callback_enter)
-                   : -1)
+           << (timing.callback_entered ? us(timing.begin, timing.callback_enter)
+                                       : -1)
            << " client_submit_us="
            << (timing.submit_returned
                    ? us(timing.callback_enter, timing.submit_return)
@@ -505,13 +562,13 @@ std::ostream& operator<<(std::ostream& output, const RpcPoolCallTiming& timing) 
 #ifdef MOONCAKE_RPC_SUBMIT_TRACE_VERSION
     if (timing.submit_trace) {
         const auto& trace = *timing.submit_trace;
-        output << " b_wrapper_us="
-               << (trace.Has(coro_rpc::mooncake_submit_trace_t::Begin)
-                       ? us(timing.callback_enter,
-                            trace.times[
-                                coro_rpc::mooncake_submit_trace_t::Begin])
-                       : -1)
-               << trace;
+        output
+            << " b_wrapper_us="
+            << (trace.Has(coro_rpc::mooncake_submit_trace_t::Begin)
+                    ? us(timing.callback_enter,
+                         trace.times[coro_rpc::mooncake_submit_trace_t::Begin])
+                    : -1)
+            << trace;
     } else {
         output << " b_diag=off";
     }
@@ -532,7 +589,8 @@ auto MeasureRpcClientSubmit(coro_rpc::coro_rpc_client& client,
     timing.callback_tid = static_cast<uint64_t>(::syscall(SYS_gettid));
     timing.client_id = client.get_client_id();
     timing.client_object = reinterpret_cast<uintptr_t>(&client);
-    timing.executor_object = reinterpret_cast<uintptr_t>(&client.get_executor());
+    timing.executor_object =
+        reinterpret_cast<uintptr_t>(&client.get_executor());
 
     // Await only the outer submission coroutine. Return its response Lazy
     // unchanged so the pool retains its existing response/connection lifetime.
@@ -564,63 +622,47 @@ auto MeasureRpcClientSubmit(coro_rpc::coro_rpc_client& client,
 
 }  // namespace
 
-template <auto ServiceMethod, typename ReturnType, typename... Args>
-tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
-    const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    const bool breakdown_log =
-        mooncake::logging::ShouldSampleHiFreqLog(trace_id);
-    const auto total_start =
-        breakdown_log ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
-    auto pool = client_accessor_.GetClientPool();
-    const auto pool_end =
-        breakdown_log ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
-    uint64_t rpc_call_us = 0;
-    uint64_t result_get_us = 0;
-    uint64_t result_parse_us = 0;
-    RpcPoolCallTiming pool_timing;
+DEFINE_WEIGHT_RPC_NAME(BeginWeightImport);
+DEFINE_WEIGHT_RPC_NAME(CommitWeightImport);
+DEFINE_WEIGHT_RPC_NAME(AbortWeightImport);
+DEFINE_WEIGHT_RPC_NAME(GetWeightRevision);
+DEFINE_WEIGHT_RPC_NAME(ListWeightRevisions);
+DEFINE_WEIGHT_RPC_NAME(AcquireWeightRevisionLease);
+DEFINE_WEIGHT_RPC_NAME(RenewWeightRevisionLease);
+DEFINE_WEIGHT_RPC_NAME(ReleaseWeightRevisionLease);
+DEFINE_WEIGHT_RPC_NAME(StartWeightResidencyOperation);
+DEFINE_WEIGHT_RPC_NAME(QueryWeightOperation);
+DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 
+#undef DEFINE_WEIGHT_RPC_NAME
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
+    const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
+    Args&&... args) {
+    RpcDrainGuard::ScopedCall inflight(rpc_drain_);
+    if (!inflight.ok()) {
+        return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
     // Increment RPC counter
     if (metrics_) {
         metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
     }
 
     auto start_time = std::chrono::steady_clock::now();
-    auto rpc_result = async_simple::coro::syncAwait(
+    return async_simple::coro::syncAwait(
         [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
-            if (breakdown_log) pool_timing.Start();
-            auto ret = co_await pool->send_request(
+            auto ret = co_await client_pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
-                    if (breakdown_log) {
-                        return MeasureRpcClientSubmit<ServiceMethod>(
-                            client, pool_timing, std::forward<Args>(args)...);
-                    }
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
                 });
-            if (breakdown_log) {
-                pool_timing.Finish();
-                rpc_call_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        pool_timing.pool_return - pool_end)
-                        .count();
-            }
             if (!ret.has_value()) {
                 LOG(ERROR) << "Client not available";
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
-            const auto result_get_start =
-                breakdown_log ? std::chrono::steady_clock::now()
-                              : std::chrono::steady_clock::time_point{};
             auto result = co_await std::move(ret.value());
-            if (breakdown_log) {
-                result_get_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - result_get_start)
-                        .count();
-            }
             if (!result) {
                 if (result.error().code == coro_rpc::errc::timed_out) {
                     LOG(ERROR) << "RPC call timed out: " << result.error().msg;
@@ -637,106 +679,48 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            const auto result_parse_start =
-                breakdown_log ? std::chrono::steady_clock::now()
-                              : std::chrono::steady_clock::time_point{};
-            if constexpr (std::is_void_v<ReturnType>) {
-                result->result();
-                if (breakdown_log) {
-                    result_parse_us =
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() -
-                            result_parse_start)
-                            .count();
-                }
-                co_return tl::expected<void, ErrorCode>{};
-            } else {
-                auto response = result->result();
-                if (breakdown_log) {
-                    result_parse_us =
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() -
-                            result_parse_start)
-                            .count();
-                }
-                co_return std::move(response);
-            }
+            co_return result->result();
         }());
-    if (breakdown_log) {
-        const auto total_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - total_start)
-                .count();
-        // client_overhead_us: local code time excluding the RPC wire call
-        // (pool lookup + future get + result parse + call-site glue).
-        MC_LOG(INFO) << "master_rpc_client_breakdown method="
-                     << RpcNameTraits<ServiceMethod>::value
-                     << " pool_lookup_us="
-                     << std::chrono::duration_cast<std::chrono::microseconds>(
-                            pool_end - total_start)
-                            .count()
-                     << " rpc_call_us=" << rpc_call_us
-                     << " result_get_us=" << result_get_us
-                     << " result_parse_us=" << result_parse_us
-                     << pool_timing
-                     << " client_overhead_us=" << (total_us - rpc_call_us)
-                     << " total_us=" << total_us
-                     << " status=" << (rpc_result ? "ok" : "rpc_fail");
-    }
-    return rpc_result;
+}
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_pool(
+    RpcClientPool& client_accessor, Args&&... args) {
+    return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
+        client_accessor.GetClientPool(), std::forward<Args>(args)...);
+}
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
+    return invoke_rpc_with_pool<ServiceMethod, ReturnType>(
+        client_accessor_, std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_to(
     const std::string& address, Args&&... args) {
-    // 定向 RPC：用独立 targeted_accessor_ 按地址取 pool，不切换
-    // client_accessor_ 的"当前地址"，避免与业务请求竞态。pool 取自返回值，
-    // 不依赖 targeted_accessor_ 的当前状态，因此可被多线程并发调用。
     auto pool = targeted_accessor_.GetOrCreateClientPool(address);
-
-    if (metrics_) {
-        metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
-    }
-
-    return async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
-            auto ret = co_await pool->send_request(
-                [&](coro_io::client_reuse_hint,
-                    coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
-                });
-            if (!ret.has_value()) {
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
-            }
-            auto result = co_await std::move(ret.value());
-            if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
-            }
-            if constexpr (std::is_void_v<ReturnType>) {
-                result->result();
-                co_return tl::expected<void, ErrorCode>{};
-            } else {
-                co_return std::move(result->result());
-            }
-        }());
+    return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
+        pool, std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
+    RpcDrainGuard::ScopedCall inflight(rpc_drain_);
+    if (!inflight.ok()) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     const bool breakdown_log = ShouldSampleStoreTransferDiagnostics(trace_id);
-    const auto total_start =
-        breakdown_log ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
+    const auto total_start = breakdown_log
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
     auto pool = client_accessor_.GetClientPool();
-    const auto pool_end =
-        breakdown_log ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
+    const auto pool_end = breakdown_log
+                              ? std::chrono::steady_clock::now()
+                              : std::chrono::steady_clock::time_point{};
     uint64_t rpc_call_us = 0;
     uint64_t result_get_us = 0;
     uint64_t result_parse_us = 0;
@@ -839,14 +823,12 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                             .count()
                      << " rpc_call_us=" << rpc_call_us
                      << " result_get_us=" << result_get_us
-                     << " result_parse_us=" << result_parse_us
-                     << pool_timing
+                     << " result_parse_us=" << result_parse_us << pool_timing
                      << " total_us="
                      << std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - total_start)
                             .count()
-                     << " status="
-                     << (rpc_transport_ok ? "ok" : "rpc_fail");
+                     << " status=" << (rpc_transport_ok ? "ok" : "rpc_fail");
     }
     return rpc_result;
 }
@@ -855,7 +837,9 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
     RoutedCallTiming* timing, const std::string& tenant_id,
     const std::string& key, uint32_t rpc_stat_key, Args... args) {
-    const auto t_routed_start = std::chrono::steady_clock::now();
+    const auto t_routed_start = timing
+                                    ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     // 可选的 SpDiag 统计（首段 RPC = 发起 ylt 请求到拿到结果的时延，与
     // timing->rpc_first_us 同区间）：仅显式传入 PerfKey 的调用方记录
     // （Query 传 QUERY_RPC_CALL），默认 0 不记录——本模板被 7 个 routed
@@ -870,9 +854,10 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         pt_rpc->End(result ? 0 : -1);
     }
     if (timing) {
-        timing->rpc_first_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now() - t_routed_start)
-                                   .count();
+        timing->rpc_first_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_routed_start)
+                .count();
     }
 
     if (!result && (result.error() == ErrorCode::SLOT_NOT_OWNED ||
@@ -889,13 +874,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count();
-        int64_t last_ms = last_route_retry_warn_ms.load(
-            std::memory_order_relaxed);
+        int64_t last_ms =
+            last_route_retry_warn_ms.load(std::memory_order_relaxed);
         if ((last_ms == 0 || now_ms - last_ms >= 60000) &&
             last_route_retry_warn_ms.compare_exchange_strong(
                 last_ms, now_ms, std::memory_order_relaxed)) {
-            const uint64_t suppressed = route_retry_count.exchange(
-                0, std::memory_order_relaxed);
+            const uint64_t suppressed =
+                route_retry_count.exchange(0, std::memory_order_relaxed);
             LOG(WARNING) << "routed RPC hit stale routing (SLOT_NOT_OWNED/"
                          << "STALE_ROUTE), retried after refresh: "
                          << suppressed << " retries since last notice";
@@ -907,8 +892,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                                    SpDiag::PerfLevel::KEY_MODULE);
         pt_retry.Start();
         const auto t_refresh = std::chrono::steady_clock::now();
-        const bool refresh_ok =
-            RefreshSubmasterRouting() == ErrorCode::OK;
+        const bool refresh_ok = RefreshSubmasterRouting() == ErrorCode::OK;
         if (timing) {
             timing->route_refresh_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -918,14 +902,14 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         }
         if (refresh_ok && SwitchToSubmaster(tenant_id, key) == ErrorCode::OK) {
             if (timing) {
-                timing->retry_switch_us = std::chrono::duration_cast<
-                    std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - t_refresh)
-                    .count() - timing->route_refresh_us;
+                timing->retry_switch_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_refresh)
+                        .count() -
+                    timing->route_refresh_us;
             }
             const auto t_retry = std::chrono::steady_clock::now();
-            auto retry_result =
-                invoke_rpc<ServiceMethod, ReturnType>(args...);
+            auto retry_result = invoke_rpc<ServiceMethod, ReturnType>(args...);
             if (timing) {
                 timing->rpc_retry_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1039,8 +1023,8 @@ void MasterClient::RetryBatchOnStaleRoute(
     if ((last_ms == 0 || now_ms - last_ms >= 60000) &&
         last_batch_route_retry_warn_ms.compare_exchange_strong(
             last_ms, now_ms, std::memory_order_relaxed)) {
-        const uint64_t suppressed = batch_route_retry_count.exchange(
-            0, std::memory_order_relaxed);
+        const uint64_t suppressed =
+            batch_route_retry_count.exchange(0, std::memory_order_relaxed);
         LOG(WARNING) << "batch RPC hit routing transient (STALE_ROUTE/"
                      << "SLOT_NOT_OWNED/SLOT_MIGRATING/no-owner), retried "
                         "failed keys after refresh: "
@@ -1080,7 +1064,63 @@ void MasterClient::RetryBatchOnStaleRoute(
     pt_retry.End(all_ok ? 0 : -1);
 }
 
-MasterClient::~MasterClient() = default;
+MasterClient::~MasterClient() {
+    // Never release the pool under a suspended request coroutine (#3909).
+    // 30s is generous: every request carries its own RPC timeout.
+    if (!rpc_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(ERROR) << "MasterClient teardown: RPCs still in flight after "
+                      "30s drain; releasing the pool regardless";
+    }
+}
+
+void MasterClient::EnableHaConnectionPolicy() {
+    MutexLocker lock(&connect_mutex_);
+    if (!client_addr_param_.empty()) {
+        ha_control_client_accessor_.GetOrCreateClientPool(client_addr_param_);
+    }
+    ha_connection_policy_enabled_.store(true, std::memory_order_release);
+}
+
+#define DEFINE_WEIGHT_CLIENT_METHOD(method, request_type, result_type)       \
+    WeightRpcResult<result_type> MasterClient::method(                       \
+        const request_type& request) {                                       \
+        return invoke_rpc<&WrappedMasterService::method,                     \
+                          tl::expected<result_type, WeightManagementError>>( \
+            request, tenant_id_.value());                                    \
+    }
+
+DEFINE_WEIGHT_CLIENT_METHOD(BeginWeightImport, BeginWeightImportRequest,
+                            WeightRevisionMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(CommitWeightImport, CommitWeightImportRequest,
+                            WeightRevisionMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(AbortWeightImport, AbortWeightImportRequest,
+                            WeightRevisionMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(GetWeightRevision, GetWeightRevisionRequest,
+                            WeightRevisionView)
+DEFINE_WEIGHT_CLIENT_METHOD(ListWeightRevisions, ListWeightRevisionsRequest,
+                            ListWeightRevisionsResponse)
+DEFINE_WEIGHT_CLIENT_METHOD(AcquireWeightRevisionLease,
+                            AcquireWeightRevisionLeaseRequest,
+                            WeightRevisionLease)
+DEFINE_WEIGHT_CLIENT_METHOD(RenewWeightRevisionLease,
+                            RenewWeightRevisionLeaseRequest,
+                            WeightRevisionLease)
+DEFINE_WEIGHT_CLIENT_METHOD(StartWeightResidencyOperation,
+                            StartWeightResidencyOperationRequest,
+                            WeightResidencyOperation)
+DEFINE_WEIGHT_CLIENT_METHOD(QueryWeightOperation, QueryWeightOperationRequest,
+                            WeightResidencyOperation)
+DEFINE_WEIGHT_CLIENT_METHOD(DeleteWeightRevision, DeleteWeightRevisionRequest,
+                            WeightRevisionMetadata)
+
+#undef DEFINE_WEIGHT_CLIENT_METHOD
+
+WeightRpcResult<void> MasterClient::ReleaseWeightRevisionLease(
+    const ReleaseWeightRevisionLeaseRequest& request) {
+    return invoke_rpc<&WrappedMasterService::ReleaseWeightRevisionLease,
+                      tl::expected<void, WeightManagementError>>(
+        request, tenant_id_.value());
+}
 
 void MasterClient::WarmupRpcPool() {
     auto pool = client_accessor_.GetClientPool();
@@ -1092,8 +1132,9 @@ void MasterClient::WarmupRpcPool() {
                   << "MC_YLT_RPC_POOL_WARMUP";
         return;
     }
-    const size_t target_connections = Environ::Get().GetYltRpcPoolWarmupConnections(
-        pool->get_pool_config().max_connection);
+    const size_t target_connections =
+        Environ::Get().GetYltRpcPoolWarmupConnections(
+            pool->get_pool_config().max_connection);
     if (target_connections == 0) {
         LOG(INFO) << "Master RPC pool warmup disabled: target_connections=0";
         return;
@@ -1127,14 +1168,21 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     timer.LogRequest("master_addr=", master_addr);
 
     MutexLocker lock(&connect_mutex_);
-    if (client_addr_param_ != master_addr) {
+    const bool use_ha_control_pool =
+        ha_connection_policy_enabled_.load(std::memory_order_acquire);
+    if (use_ha_control_pool) {
+        ha_probe_client_accessor_.GetOrCreateClientPool(master_addr);
+    } else {
         client_accessor_.GetOrCreateClientPool(master_addr);
-        client_addr_param_ = master_addr;
     }
     // The client pool does not have native connection check method, so we need
     // to use custom ServiceReady API.
     auto result =
-        invoke_rpc<&WrappedMasterService::ServiceReady, std::string>();
+        use_ha_control_pool
+            ? invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
+                                   std::string>(ha_probe_client_accessor_)
+            : invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
+                                   std::string>(client_accessor_);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -1148,6 +1196,13 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
         timer.LogResponse("error_code=", ErrorCode::INVALID_VERSION);
         return ErrorCode::INVALID_VERSION;
     }
+    if (use_ha_control_pool) {
+        // Only move foreground traffic after the fast control-plane probe has
+        // established that the new leader is ready and version-compatible.
+        client_accessor_.GetOrCreateClientPool(master_addr);
+        ha_control_client_accessor_.GetOrCreateClientPool(master_addr);
+    }
+    client_addr_param_ = master_addr;
     WarmupRpcPool();
     timer.LogResponse("error_code=", ErrorCode::OK);
     return ErrorCode::OK;
@@ -1199,9 +1254,12 @@ std::optional<std::string> MasterClient::ResolveSubmaster(
     const uint16_t slot = partition::KvHashMap::Compute(tenant_id_, key);
     auto submaster = partition_router_.ResolveSubmaster(slot);
     if (submaster) {
-        LOG(INFO) << "ResolveSubmaster hit: tenant=" << tenant_id_.value()
-                  << " key=" << key << " slot=" << slot
-                  << " submaster=" << *submaster;
+        if (mooncake::logging::ShouldSampleHiFreqLog(
+                mooncake::logging::CurrentTraceId()) &&
+            mooncake::logging::ShouldLog(google::INFO))
+            MC_LOG(INFO) << "ResolveSubmaster hit: tenant="
+                         << tenant_id_.value() << " key=" << key
+                         << " slot=" << slot << " submaster=" << *submaster;
     } else {
         LOG(WARNING) << "ResolveSubmaster miss: tenant=" << tenant_id_.value()
                      << " key=" << key << " slot=" << slot
@@ -1254,16 +1312,16 @@ ErrorCode MasterClient::SwitchToSubmaster(const std::string& tenant_id,
     }
 
     SwitchToSubmasterByAddress(*submaster);
-    // 每次单 key RPC 一条：随 QPS 刷屏，降为 VLOG(1)。
+    // 每次单 key RPC 一条：随 QPS 刷屏，降为 MC_VLOG(1)。
     // 命中延迟分布已由 CVM_ROUTE_SWITCH 打点覆盖，日志仅调试用。
-    VLOG(1) << "SwitchToSubmaster: tenant=" << tenant_id << " key=" << key
-            << " slot=" << slot << " -> submaster=" << *submaster;
+    MC_VLOG(1) << "SwitchToSubmaster: tenant=" << tenant_id << " key=" << key
+               << " slot=" << slot << " -> submaster=" << *submaster;
     pt_switch.End(0);
     return ErrorCode::OK;
 }
 
-tl::expected<std::string, ErrorCode>
-MasterClient::ResolveVSegmentSubmaster(const std::string& partition_id) {
+tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
+    const std::string& partition_id) {
     std::string cluster_namespace;
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
@@ -1301,7 +1359,8 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
     // 巨尾归因（残差段）：BatchQuery 总时长减去 RouteRefresh/RpcSend/ResultGet
     // 的残差主要由本函数承担（slot→owner 分组 + 描述日志构建）。
-    // status: 0=全部命中 / 2=存在无 owner 的 key（与 RouteSwitch miss=2 对齐）。
+    // status: 0=全部命中 / 2=存在无 owner 的 key（与 RouteSwitch miss=2
+    // 对齐）。
     SpDiag::PerfPoint pt_group(PerfKey::CVM_RPC_BATCH_ROUTE_GROUP,
                                SpDiag::PerfLevel::MODULE);
     pt_group.Start();
@@ -1316,7 +1375,7 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
     }
 
     // 每批一条的分组描述日志会随 QPS 刷屏且拖慢热路径（含在 RouteGroup
-    // 打点窗口内），降为 VLOG(1)；描述串构建同样用 VLOG_IS_ON 门控，
+    // 打点窗口内），降为 MC_VLOG(1)；描述串构建同样用 VLOG_IS_ON 门控，
     // 关闭时零开销。
     if (VLOG_IS_ON(1)) {
         std::string group_desc;
@@ -1324,13 +1383,13 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
             if (!group_desc.empty()) {
                 group_desc += ", ";
             }
-            group_desc += (submaster.empty() ? std::string("<none>")
-                                             : submaster);
+            group_desc +=
+                (submaster.empty() ? std::string("<none>") : submaster);
             group_desc += ":" + std::to_string(indices.size());
         }
-        VLOG(1) << "GroupKeysBySubmaster: tenant=" << tenant_id
-                << " total_keys=" << keys.size() << " groups=" << groups.size()
-                << " [" << group_desc << "]";
+        MC_VLOG(1) << "GroupKeysBySubmaster: tenant=" << tenant_id
+                   << " total_keys=" << keys.size()
+                   << " groups=" << groups.size() << " [" << group_desc << "]";
     }
     pt_group.End(has_miss ? 2 : 0);
     return groups;
@@ -1347,10 +1406,10 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
         return tl::make_unexpected(switch_err);
     }
 
-    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::ExistKey,
-                                            bool>(
-        /*timing=*/nullptr, tenant_id_.value(), object_key,
-        /*rpc_stat_key=*/0, object_key, tenant_id_.value());
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::ExistKey, bool>(
+            /*timing=*/nullptr, tenant_id_.value(), object_key,
+            /*rpc_stat_key=*/0, object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1424,6 +1483,29 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
     return results;
 }
 
+tl::expected<bool, ErrorCode> MasterClient::ProbeKey(
+    const std::string& object_key) {
+    ScopedVLogTimer timer(1, "MasterClient::ProbeKey");
+    timer.LogRequest("object_key=", object_key);
+
+    auto result = invoke_rpc<&WrappedMasterService::ProbeKey, bool>(
+        object_key, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
+    const std::vector<std::string>& object_keys,
+    const GrantLeasePolicy& policy) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchProbeKey");
+    timer.LogRequest("keys_count=", object_keys.size());
+
+    auto result = invoke_batch_rpc<&WrappedMasterService::BatchProbeKey, bool>(
+        object_keys.size(), policy, object_keys, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " keys");
+    return result;
+}
+
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
 MasterClient::CalcCacheStats() {
     return invoke_rpc<&WrappedMasterService::CalcCacheStats,
@@ -1455,8 +1537,8 @@ MasterClient::BatchReplicaClear(const std::vector<std::string>& object_keys,
                      ", client_id=", client_id,
                      ", segment_name=", segment_name);
     auto result = invoke_rpc<&WrappedMasterService::BatchReplicaClear,
-                             std::vector<std::string>>(object_keys, client_id,
-                                                       segment_name);
+                             std::vector<std::string>>(
+        object_keys, client_id, segment_name, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1485,15 +1567,14 @@ vsegment::VSegmentPutStartResult MasterClient::VSegmentPutStart(
     const std::string& partition_id, uint64_t route_epoch,
     const std::string& operation_id, uint64_t length,
     const std::string& profile_name) {
-    auto invoke = [&]()
-        -> tl::expected<vsegment::VSegmentPutStartResult, ErrorCode> {
+    auto invoke =
+        [&]() -> tl::expected<vsegment::VSegmentPutStartResult, ErrorCode> {
         auto target = ResolveVSegmentSubmaster(partition_id);
         if (!target) return tl::make_unexpected(target.error());
         if (target->empty()) {
             return invoke_rpc<&WrappedMasterService::VSegmentPutStart,
                               vsegment::VSegmentPutStartResult>(
-                partition_id, route_epoch, operation_id, length,
-                profile_name);
+                partition_id, route_epoch, operation_id, length, profile_name);
         }
         return invoke_rpc_to<&WrappedMasterService::VSegmentPutStart,
                              vsegment::VSegmentPutStartResult>(
@@ -1505,16 +1586,16 @@ vsegment::VSegmentPutStartResult MasterClient::VSegmentPutStart(
     return {result.error(), operation_id, {}, "vsegment PutStart RPC failed"};
 }
 
-ErrorCode MasterClient::VSegmentPutEnd(
-    const VSegmentDescriptor& replica, uint64_t route_epoch,
-    const std::string& operation_id, const std::string& object_id) {
+ErrorCode MasterClient::VSegmentPutEnd(const VSegmentDescriptor& replica,
+                                       uint64_t route_epoch,
+                                       const std::string& operation_id,
+                                       const std::string& object_id) {
     auto invoke = [&]() -> tl::expected<ErrorCode, ErrorCode> {
         auto target = ResolveVSegmentSubmaster(replica.partition_id);
         if (!target) return tl::make_unexpected(target.error());
         if (target->empty()) {
-            return invoke_rpc<&WrappedMasterService::VSegmentPutEnd,
-                              ErrorCode>(replica, route_epoch, operation_id,
-                                         object_id);
+            return invoke_rpc<&WrappedMasterService::VSegmentPutEnd, ErrorCode>(
+                replica, route_epoch, operation_id, object_id);
         }
         return invoke_rpc_to<&WrappedMasterService::VSegmentPutEnd, ErrorCode>(
             *target, replica, route_epoch, operation_id, object_id);
@@ -1523,16 +1604,17 @@ ErrorCode MasterClient::VSegmentPutEnd(
     return result ? result.value() : result.error();
 }
 
-ErrorCode MasterClient::VSegmentPutRevoke(
-    const std::string& partition_id, const std::string& vsegment_id,
-    uint64_t route_epoch, const std::string& operation_id) {
+ErrorCode MasterClient::VSegmentPutRevoke(const std::string& partition_id,
+                                          const std::string& vsegment_id,
+                                          uint64_t route_epoch,
+                                          const std::string& operation_id) {
     auto invoke = [&]() -> tl::expected<ErrorCode, ErrorCode> {
         auto target = ResolveVSegmentSubmaster(partition_id);
         if (!target) return tl::make_unexpected(target.error());
         if (target->empty()) {
             return invoke_rpc<&WrappedMasterService::VSegmentPutRevoke,
-                              ErrorCode>(partition_id, vsegment_id,
-                                         route_epoch, operation_id);
+                              ErrorCode>(partition_id, vsegment_id, route_epoch,
+                                         operation_id);
         }
         return invoke_rpc_to<&WrappedMasterService::VSegmentPutRevoke,
                              ErrorCode>(*target, partition_id, vsegment_id,
@@ -1550,6 +1632,12 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     // query 逐段归因（对齐 get_into_breakdown 风格）：switch（路由解析+建连）
     // 与 routed（RPC 含重试/退避）分段。与 invoke_rpc 内层的
     // master_rpc_client_breakdown（pool_lookup/rpc_call/result_get）互补。
+    const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
+                                   mooncake::logging::CurrentTraceId()) &&
+                               mooncake::logging::ShouldLog(google::INFO);
+    // Timing capture is unconditional: the breakdown[get_buffer] main line is
+    // emitted on failures regardless of the sampling roll, so its query
+    // sub-fields must be populated in every case. Only log emission is sampled.
     const auto t0 = std::chrono::steady_clock::now();
     // SpDiag 统计：Query 三段下钻（与 query_rpc_breakdown trace 字段同区
     // 间）——RouteSwitch（路由解析/切换）、RpcCall（InvokeRoutedWithSlotRetry
@@ -1568,23 +1656,27 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
         pt_switch.Start();
         const auto t_switch = std::chrono::steady_clock::now();
         switch_err = SwitchToSubmaster(tenant_id, object_key);
-        switch_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t_switch)
-                .count();
+        switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_switch)
+                        .count();
         pt_switch.End(switch_err == ErrorCode::OK ? 0 : -1);
     }
     if (switch_err != ErrorCode::OK) {
+        // Route failure still contributes its window to the request's query
+        // sub-segments (the main line emits on failure).
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", switch_err);
         pt_total.End(-1);
-        MC_LOG(INFO) << "query_rpc_breakdown key[" << object_key
-                     << "] switch_us[" << switch_us << "] rpc_first_us[0]"
-                     << "] total_us["
-                     << std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count()
-                     << "] retry_count[0] backoff_count[0] status[switch_fail_"
-                     << static_cast<int>(switch_err) << "]";
+        if (breakdown_log)
+            MC_LOG(INFO)
+                << "query_rpc_breakdown key[" << object_key << "] switch_us["
+                << switch_us << "] rpc_first_us[0]"
+                << "] total_us["
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count()
+                << "] retry_count[0] backoff_count[0] status[switch_fail_"
+                << static_cast<int>(switch_err) << "]";
         return tl::make_unexpected(switch_err);
     }
 
@@ -1596,29 +1688,40 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
             /*rpc_stat_key=*/static_cast<uint32_t>(PerfKey::QUERY_RPC_CALL),
             object_key, tenant_id, trace_id, client_id_);
     timer.LogResponseExpected(result);
+    // Accumulate into the request stash (Client::Query may re-route and call
+    // this twice, and InvokeRoutedWithSlotRetry may retry internally).
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us + timing.rpc_retry_us +
+                                   timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
 
-    const char* status = "ok";
-    if (!result && timing.backoff_count > 0) {
-        status = "backoff_exhausted";
-    } else if (!result) {
-        status = "rpc_fail";
-    } else if (timing.retry_count > 0) {
-        status = "retry_ok";
-    } else if (timing.backoff_count > 0) {
-        status = "backoff_ok";
+    if (breakdown_log) {
+        const char* status = "ok";
+        if (!result && timing.backoff_count > 0) {
+            status = "backoff_exhausted";
+        } else if (!result) {
+            status = "rpc_fail";
+        } else if (timing.retry_count > 0) {
+            status = "retry_ok";
+        } else if (timing.backoff_count > 0) {
+            status = "backoff_ok";
+        }
+        MC_LOG(INFO) << "query_rpc_breakdown key[" << object_key
+                     << "] switch_us[" << switch_us << "] rpc_first_us["
+                     << timing.rpc_first_us << "] route_refresh_us["
+                     << timing.route_refresh_us << "] retry_switch_us["
+                     << timing.retry_switch_us << "] rpc_retry_us["
+                     << timing.rpc_retry_us << "] backoff_us["
+                     << timing.backoff_us << "] total_us["
+                     << std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count()
+                     << "] retry_count[" << timing.retry_count
+                     << "] backoff_count[" << timing.backoff_count
+                     << "] status[" << status << "]";
     }
-    MC_LOG(INFO) << "query_rpc_breakdown key[" << object_key << "] switch_us["
-                 << switch_us << "] rpc_first_us[" << timing.rpc_first_us
-                 << "] route_refresh_us[" << timing.route_refresh_us
-                 << "] retry_switch_us[" << timing.retry_switch_us
-                 << "] rpc_retry_us[" << timing.rpc_retry_us << "] backoff_us["
-                 << timing.backoff_us << "] total_us["
-                 << std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count()
-                 << "] retry_count[" << timing.retry_count
-                 << "] backoff_count[" << timing.backoff_count << "] status["
-                 << status << "]";
     pt_total.End(result ? 0 : -1);
     return result;
 }
@@ -1638,11 +1741,18 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     // Single-master mode (routing not loaded): use the original batch path.
     if (partition_router_.Size() == 0) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto result =
             invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                             GetReplicaListResponse>(
-                object_keys.size(), object_keys, tenant_id, trace_id,
-                client_id_);
+                             GetReplicaListResponse>(object_keys.size(),
+                                                     object_keys, tenant_id,
+                                                     trace_id, client_id_);
+        AccumulateQueryTiming(
+            g_request_timing, 0,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_rpc)
+                .count(),
+            0, 0);
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
@@ -1651,15 +1761,27 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
         object_keys.size(),
         tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
 
+    auto us_since = [](auto begin) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - begin)
+            .count();
+    };
+    int64_t route_us = 0;
+    int64_t rpc_us = 0;
+
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+    const auto t_group = std::chrono::steady_clock::now();
     auto groups = GroupKeysBySubmaster(object_keys, tenant_id);
+    route_us += us_since(t_group);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             LOG(WARNING) << "BatchGetReplicaList: " << indices.size()
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
+        const auto t_switch = std::chrono::steady_clock::now();
         SwitchToSubmasterByAddress(submaster);
+        route_us += us_since(t_switch);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -1667,10 +1789,12 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             group_keys.push_back(object_keys[idx]);
         }
 
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto group_result =
             invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
                              GetReplicaListResponse>(
                 group_keys.size(), group_keys, tenant_id, trace_id, client_id_);
+        rpc_us += us_since(t_rpc);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -1678,6 +1802,7 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
+    const auto t_retry = std::chrono::steady_clock::now();
     RetryBatchOnStaleRoute<GetReplicaListResponse>(
         tenant_id, object_keys, results,
         [this, &results, tenant_id, trace_id](
@@ -1686,9 +1811,9 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             SwitchToSubmasterByAddress(submaster);
             auto group_result =
                 invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                                 GetReplicaListResponse>(
-                    group_keys.size(), group_keys, tenant_id, trace_id,
-                    client_id_);
+                                 GetReplicaListResponse>(group_keys.size(),
+                                                         group_keys, tenant_id,
+                                                         trace_id, client_id_);
             if (group_result.size() != group_orig.size()) {
                 return false;
             }
@@ -1701,9 +1826,50 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             }
             return all_ok;
         });
+    const int64_t retry_us = us_since(t_retry);
+    AccumulateQueryTiming(g_request_timing, route_us, rpc_us, retry_us,
+                          retry_us > 0 ? 1 : 0);
 
     timer.LogResponse("result=", results.size(), " operations");
     return results;
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterClient::GetReplicaListReadOnly(const std::string& object_key) {
+    return GetReplicaListReadOnly(object_key, tenant_id_.value());
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterClient::GetReplicaListReadOnly(const std::string& object_key,
+                                     const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MasterClient::GetReplicaListReadOnly");
+    timer.LogRequest("object_key=", object_key, ", tenant_id=", tenant_id);
+
+    auto result = invoke_rpc<&WrappedMasterService::GetReplicaListForAdmin,
+                             GetReplicaListResponse>(object_key, tenant_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListReadOnly(
+    const std::vector<std::string>& object_keys) {
+    return BatchGetReplicaListReadOnly(object_keys, tenant_id_.value());
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListReadOnly(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaListReadOnly");
+    timer.LogRequest("keys_count=", object_keys.size(),
+                     ", tenant_id=", tenant_id);
+
+    auto result =
+        invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaListForAdmin,
+                         GetReplicaListResponse>(object_keys.size(),
+                                                 object_keys, tenant_id);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
 }
 
 tl::expected<PutStartResult, ErrorCode>
@@ -1725,8 +1891,8 @@ MasterClient::PutStart(const std::string& key,
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<
-        &WrappedMasterService::PutStart, PutStartResult>(
+    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::PutStart,
+                                            PutStartResult>(
         /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
         client_id_, key, total_slice_length, config, tenant_id_.value(),
         trace_id);
@@ -1756,11 +1922,10 @@ MasterClient::BatchPutStart(
 
     // Single-master mode (routing not loaded): use the original batch path.
     if (partition_router_.Size() == 0) {
-        auto result =
-            invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
-                             PutStartResult>(
-                keys.size(), client_id_, keys, total_slice_lengths, config,
-                tenant_id_.value(), trace_id);
+        auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+                                       PutStartResult>(
+            keys.size(), client_id_, keys, total_slice_lengths, config,
+            tenant_id_.value(), trace_id);
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
@@ -1787,10 +1952,12 @@ MasterClient::BatchPutStart(
             group_total_slice_lengths.push_back(total_slice_lengths[idx]);
         }
 
-        auto group_result = invoke_batch_rpc<
-            &WrappedMasterService::BatchPutStart, PutStartResult>(
-            group_keys.size(), client_id_, group_keys,
-            group_total_slice_lengths, config, tenant_id_.value(), trace_id);
+        auto group_result =
+            invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+                             PutStartResult>(group_keys.size(), client_id_,
+                                             group_keys,
+                                             group_total_slice_lengths, config,
+                                             tenant_id_.value(), trace_id);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -1798,7 +1965,7 @@ MasterClient::BatchPutStart(
 
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误
-    //（Client::StartBatchPut 收到后走 SetTerminalError，不再有下一轮）。
+    // （Client::StartBatchPut 收到后走 SetTerminalError，不再有下一轮）。
     RetryBatchOnStaleRoute<PutStartResult>(
         tenant_id_.value(), keys, results,
         [this, &results, &config, &total_slice_lengths, trace_id](
@@ -1810,11 +1977,12 @@ MasterClient::BatchPutStart(
             for (size_t idx : group_orig) {
                 group_total_slice_lengths.push_back(total_slice_lengths[idx]);
             }
-            auto group_result = invoke_batch_rpc<
-                &WrappedMasterService::BatchPutStart, PutStartResult>(
-                group_keys.size(), client_id_, group_keys,
-                group_total_slice_lengths, config, tenant_id_.value(),
-                trace_id);
+            auto group_result =
+                invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+                                 PutStartResult>(
+                    group_keys.size(), client_id_, group_keys,
+                    group_total_slice_lengths, config, tenant_id_.value(),
+                    trace_id);
             if (group_result.size() != group_orig.size()) {
                 return false;
             }
@@ -1846,11 +2014,11 @@ tl::expected<void, ErrorCode> MasterClient::PutEnd(
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::PutEnd,
-                                            void>(
-        /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
-        /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
-        tenant_id_.value(), trace_id, operation_id);
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::PutEnd, void>(
+            /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
+            /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
+            tenant_id_.value(), trace_id, operation_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1952,10 +2120,10 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
         return tl::make_unexpected(switch_err);
     }
 
-    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::PutRevoke,
-                                            void>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, replica_type, tenant_id_.value(), operation_id);
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::PutRevoke, void>(
+            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            client_id_, key, replica_type, tenant_id_.value(), operation_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -2007,9 +2175,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
         tenant_id_.value(), keys, results,
-        [this, &results, replica_type](
-            const std::string& submaster, std::vector<std::string> group_keys,
-            const std::vector<size_t>& group_orig) {
+        [this, &results, replica_type](const std::string& submaster,
+                                       std::vector<std::string> group_keys,
+                                       const std::vector<size_t>& group_orig) {
             SwitchToSubmasterByAddress(submaster);
             auto group_result =
                 invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
@@ -2032,15 +2200,20 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
     return results;
 }
 
-tl::expected<PutStartResult, ErrorCode>
-MasterClient::UpsertStart(const std::string& key,
-                          const std::vector<size_t>& slice_lengths,
-                          const ReplicateConfig& config) {
+tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
+    const std::string& key, const std::vector<size_t>& slice_lengths,
+    const ReplicateConfig& config) {
     ScopedVLogTimer timer(1, "MasterClient::UpsertStart");
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
+    const auto t_switch = std::chrono::steady_clock::now();
     ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
+    const int64_t switch_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_switch)
+            .count();
     if (switch_err != ErrorCode::OK) {
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", switch_err);
         return tl::make_unexpected(switch_err);
     }
@@ -2051,12 +2224,20 @@ MasterClient::UpsertStart(const std::string& key,
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<
-        &WrappedMasterService::UpsertStart, PutStartResult>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, total_slice_length, config, tenant_id_.value(),
-        trace_id);
+    RoutedCallTiming timing;
+    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertStart,
+                                            PutStartResult>(
+        &timing, tenant_id_.value(), key, /*rpc_stat_key=*/0, client_id_, key,
+        total_slice_length, config, tenant_id_.value(), trace_id);
     timer.LogResponseExpected(result);
+    // The upsert "query" phase is the UpsertStart RPC: expose the same
+    // route/rpc/retry sub-segments the read side reports.
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us + timing.rpc_retry_us +
+                                   timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
     return result;
 }
 
@@ -2169,11 +2350,11 @@ tl::expected<void, ErrorCode> MasterClient::UpsertEnd(
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertEnd,
-                                            void>(
-        /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
-        /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
-        tenant_id_.value(), trace_id, operation_id);
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertEnd, void>(
+            /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
+            /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
+            tenant_id_.value(), trace_id, operation_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -2231,9 +2412,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
         tenant_id_.value(), keys, results,
-        [this, &results, &object_metas](
-            const std::string& submaster, std::vector<std::string> group_keys,
-            const std::vector<size_t>& group_orig) {
+        [this, &results, &object_metas](const std::string& submaster,
+                                        std::vector<std::string> group_keys,
+                                        const std::vector<size_t>& group_orig) {
             SwitchToSubmasterByAddress(submaster);
             std::vector<ObjectMeta> group_object_metas;
             group_object_metas.reserve(group_orig.size());
@@ -2274,11 +2455,11 @@ tl::expected<void, ErrorCode> MasterClient::UpsertRevoke(
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<
-        &WrappedMasterService::UpsertRevoke, void>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, replica_type, tenant_id_.value(), trace_id,
-        operation_id);
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertRevoke, void>(
+            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            client_id_, key, replica_type, tenant_id_.value(), trace_id,
+            operation_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -2328,9 +2509,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
         tenant_id_.value(), keys, results,
-        [this, &results](
-            const std::string& submaster, std::vector<std::string> group_keys,
-            const std::vector<size_t>& group_orig) {
+        [this, &results](const std::string& submaster,
+                         std::vector<std::string> group_keys,
+                         const std::vector<size_t>& group_orig) {
             SwitchToSubmasterByAddress(submaster);
             auto group_result =
                 invoke_batch_rpc<&WrappedMasterService::BatchUpsertRevoke,
@@ -2364,9 +2545,10 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
         return tl::make_unexpected(switch_err);
     }
 
-    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::Remove, void>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0, key,
-        force, tenant_id_.value());
+    auto result =
+        InvokeRoutedWithSlotRetry<&WrappedMasterService::Remove, void>(
+            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            key, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -2399,8 +2581,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
 
     // Single-master mode (routing not loaded): use the original batch path.
     if (partition_router_.Size() == 0) {
-        auto result = invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
-            keys.size(), keys, force, tenant_id_.value());
+        auto result =
+            invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
+                keys.size(), keys, force, tenant_id_.value());
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
@@ -2436,9 +2619,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     RetryBatchOnStaleRoute<void>(
         tenant_id_.value(), keys, results,
-        [this, &results, force](
-            const std::string& submaster, std::vector<std::string> group_keys,
-            const std::vector<size_t>& group_orig) {
+        [this, &results, force](const std::string& submaster,
+                                std::vector<std::string> group_keys,
+                                const std::vector<size_t>& group_orig) {
             SwitchToSubmasterByAddress(submaster);
             auto group_result =
                 invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
@@ -2622,8 +2805,17 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
     ScopedVLogTimer timer(1, "MasterClient::Ping");
     timer.LogRequest("client_id=", client_id_);
 
+    std::shared_ptr<RpcClientPool::ClientPool> ping_pool;
+    {
+        MutexLocker lock(&connect_mutex_);
+        ping_pool =
+            ha_connection_policy_enabled_.load(std::memory_order_acquire)
+                ? ha_control_client_accessor_.GetClientPool()
+                : client_accessor_.GetClientPool();
+    }
     auto result =
-        invoke_rpc<&WrappedMasterService::Ping, PingResponse>(client_id_);
+        invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
+            ping_pool, client_id_);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -2667,9 +2859,8 @@ tl::expected<SegmentStatus, ErrorCode> MasterClient::QuerySegmentStatusById(
     return result;
 }
 
-tl::expected<SegmentStatus, ErrorCode>
-MasterClient::QuerySegmentStatusByIdTo(const std::string& address,
-                                       const UUID& segment_id) {
+tl::expected<SegmentStatus, ErrorCode> MasterClient::QuerySegmentStatusByIdTo(
+    const std::string& address, const UUID& segment_id) {
     ScopedVLogTimer timer(1, "MasterClient::QuerySegmentStatusByIdTo");
     timer.LogRequest("address=", address, ", segment_id=", segment_id);
 
@@ -2703,9 +2894,20 @@ tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
     return result;
 }
 
+tl::expected<void, ErrorCode> MasterClient::UnmountLocalDiskSegment(
+    const UUID& client_id) {
+    ScopedVLogTimer timer(1, "MasterClient::UnmountLocalDiskSegment");
+    timer.LogRequest("client_id=", client_id);
+
+    auto result =
+        invoke_rpc<&WrappedMasterService::UnmountLocalDiskSegment, void>(
+            client_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegmentTo(
-    const std::string& address, const UUID& client_id,
-    bool enable_offloading) {
+    const std::string& address, const UUID& client_id, bool enable_offloading) {
     ScopedVLogTimer timer(1, "MasterClient::MountLocalDiskSegmentTo");
     timer.LogRequest("address=", address, ", client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
@@ -2787,10 +2989,9 @@ MasterClient::OffloadObjectHeartbeatTo(const std::string& address,
     timer.LogRequest("address=", address, ", client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
-    auto result =
-        invoke_rpc_to<&WrappedMasterService::OffloadObjectHeartbeat,
-                      std::vector<OffloadTaskItem>>(address, client_id,
-                                                    enable_offloading);
+    auto result = invoke_rpc_to<&WrappedMasterService::OffloadObjectHeartbeat,
+                                std::vector<OffloadTaskItem>>(
+        address, client_id, enable_offloading);
     return result;
 }
 
@@ -2810,9 +3011,8 @@ tl::expected<bool, ErrorCode> MasterClient::PollRemoveAllTo(
     ScopedVLogTimer timer(1, "MasterClient::PollRemoveAllTo");
     timer.LogRequest("address=", address, ", client_id=", client_id);
 
-    auto result =
-        invoke_rpc_to<&WrappedMasterService::PollRemoveAll, bool>(address,
-                                                                   client_id);
+    auto result = invoke_rpc_to<&WrappedMasterService::PollRemoveAll, bool>(
+        address, client_id);
     timer.LogResponse("should_remove_all=",
                       result.has_value() ? result.value() : false);
     return result;
@@ -2842,14 +3042,14 @@ tl::expected<void, ErrorCode> MasterClient::ReportInvalidReplicaEndpoints(
     ScopedVLogTimer timer(1, "MasterClient::ReportInvalidReplicaEndpoints");
     timer.LogRequest("endpoints_count=", endpoints.size());
     return invoke_rpc<&WrappedMasterService::ReportInvalidReplicaEndpoints,
-                     void>(endpoints);
+                      void>(endpoints);
 }
 
 tl::expected<void, ErrorCode> MasterClient::ReportInvalidReplicaEndpointsTo(
     const std::string& address, const std::vector<std::string>& endpoints) {
     ScopedVLogTimer timer(1, "MasterClient::ReportInvalidReplicaEndpointsTo");
-    timer.LogRequest("address=", address, ", endpoints_count=",
-                     endpoints.size());
+    timer.LogRequest("address=", address,
+                     ", endpoints_count=", endpoints.size());
     return invoke_rpc_to<&WrappedMasterService::ReportInvalidReplicaEndpoints,
                          void>(address, endpoints);
 }
@@ -2920,7 +3120,7 @@ MasterClient::PromotionObjectHeartbeatTo(const std::string& address,
     ScopedVLogTimer timer(1, "MasterClient::PromotionObjectHeartbeatTo");
     timer.LogRequest("address=", address, ", client_id=", client_id);
     return invoke_rpc_to<&WrappedMasterService::PromotionObjectHeartbeat,
-                        std::vector<PromotionTaskItem>>(address, client_id);
+                         std::vector<PromotionTaskItem>>(address, client_id);
 }
 
 tl::expected<std::vector<RemoveTaskItem>, ErrorCode>
@@ -2935,8 +3135,8 @@ tl::expected<std::vector<RemoveTaskItem>, ErrorCode>
 MasterClient::RemoveObjectHeartbeatTo(const std::string& address,
                                       const UUID& client_id) {
     ScopedVLogTimer timer(1, "MasterClient::RemoveObjectHeartbeatTo");
-    timer.LogRequest("address=", address, ", client_id=", client_id.first,
-                     ":", client_id.second);
+    timer.LogRequest("address=", address, ", client_id=", client_id.first, ":",
+                     client_id.second);
     return invoke_rpc_to<&WrappedMasterService::RemoveObjectHeartbeat,
                          std::vector<RemoveTaskItem>>(address, client_id);
 }
@@ -2954,10 +3154,10 @@ tl::expected<void, ErrorCode> MasterClient::AckRemoveObjectHeartbeatTo(
     const std::string& address, const UUID& client_id,
     const std::vector<RemoveTaskItem>& tasks) {
     ScopedVLogTimer timer(1, "MasterClient::AckRemoveObjectHeartbeatTo");
-    timer.LogRequest("address=", address, ", client_id=", client_id.first,
-                     ":", client_id.second, " tasks=", tasks.size());
-    return invoke_rpc_to<&WrappedMasterService::AckRemoveObjectHeartbeat,
-                         void>(address, client_id, tasks);
+    timer.LogRequest("address=", address, ", client_id=", client_id.first, ":",
+                     client_id.second, " tasks=", tasks.size());
+    return invoke_rpc_to<&WrappedMasterService::AckRemoveObjectHeartbeat, void>(
+        address, client_id, tasks);
 }
 
 tl::expected<PromotionAllocStartResponse, ErrorCode>
@@ -2986,6 +3186,17 @@ MasterClient::PromotionAllocStart(
 tl::expected<void, ErrorCode> MasterClient::NotifyPromotionSuccess(
     const UUID& client_id, const std::string& key) {
     return NotifyPromotionSuccess(client_id, key, tenant_id_.value());
+}
+
+tl::expected<void, ErrorCode> MasterClient::RegisterPrefetchTask(
+    const UUID& client_id, const std::string& key,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MasterClient::RegisterPrefetchTask");
+    timer.LogRequest("client_id=", client_id, ", key=", key);
+    auto result = invoke_rpc<&WrappedMasterService::RegisterPrefetchTask, void>(
+        client_id, key, tenant_id);
+    timer.LogResponseExpected(result);
+    return result;
 }
 
 tl::expected<void, ErrorCode> MasterClient::NotifyPromotionSuccess(
@@ -3026,14 +3237,11 @@ MasterClient::PromotionAllocStartTo(
     const std::vector<std::string>& preferred_segments) {
     ScopedVLogTimer timer(1, "MasterClient::PromotionAllocStartTo");
     timer.LogRequest("address=", address, ", client_id=", client_id,
-                     ", key=", key, ", tenant_id=", tenant_id,
-                     ", size=", size,
+                     ", key=", key, ", tenant_id=", tenant_id, ", size=", size,
                      ", preferred_count=", preferred_segments.size());
-    auto result =
-        invoke_rpc_to<&WrappedMasterService::PromotionAllocStart,
-                     PromotionAllocStartResponse>(address, client_id, key,
-                                                  tenant_id, size,
-                                                  preferred_segments);
+    auto result = invoke_rpc_to<&WrappedMasterService::PromotionAllocStart,
+                                PromotionAllocStartResponse>(
+        address, client_id, key, tenant_id, size, preferred_segments);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -3086,6 +3294,26 @@ tl::expected<CopyStartResponse, ErrorCode> MasterClient::CopyStart(
     return result;
 }
 
+tl::expected<CopyStartResponse, ErrorCode>
+MasterClient::DynamicReplicaCopyStart(
+    const std::string& key, const std::string& tenant_id,
+    const std::string& src_segment,
+    const std::vector<std::string>& tgt_segments,
+    const UUID& dynamic_replication_lease_id,
+    uint64_t dynamic_replication_version_epoch) {
+    ScopedVLogTimer timer(1, "MasterClient::DynamicReplicaCopyStart");
+    timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
+                     ", src_segment=", src_segment,
+                     ", tgt_segments_count=", tgt_segments.size());
+
+    auto result = invoke_rpc<&WrappedMasterService::DynamicReplicaCopyStart,
+                             CopyStartResponse>(
+        client_id_, key, tenant_id, src_segment, tgt_segments,
+        dynamic_replication_lease_id, dynamic_replication_version_epoch);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<QueryTaskResponse, ErrorCode> MasterClient::QueryTask(
     const UUID& task_id) {
     ScopedVLogTimer timer(1, "MasterClient::QueryTask");
@@ -3113,6 +3341,21 @@ tl::expected<void, ErrorCode> MasterClient::CopyEnd(
     return result;
 }
 
+tl::expected<void, ErrorCode> MasterClient::DynamicReplicaCopyEnd(
+    const std::string& key, const std::string& tenant_id,
+    const UUID& dynamic_replication_lease_id,
+    uint64_t dynamic_replication_version_epoch) {
+    ScopedVLogTimer timer(1, "MasterClient::DynamicReplicaCopyEnd");
+    timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
+
+    auto result =
+        invoke_rpc<&WrappedMasterService::DynamicReplicaCopyEnd, void>(
+            client_id_, key, tenant_id, dynamic_replication_lease_id,
+            dynamic_replication_version_epoch);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<std::vector<TaskAssignment>, ErrorCode> MasterClient::FetchTasks(
     size_t batch_size) {
     ScopedVLogTimer timer(1, "MasterClient::FetchTasks");
@@ -3135,6 +3378,21 @@ tl::expected<void, ErrorCode> MasterClient::CopyRevoke(
 
     auto result = invoke_rpc<&WrappedMasterService::CopyRevoke, void>(
         client_id_, key, tenant_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::DynamicReplicaCopyRevoke(
+    const std::string& key, const std::string& tenant_id,
+    const UUID& dynamic_replication_lease_id,
+    uint64_t dynamic_replication_version_epoch) {
+    ScopedVLogTimer timer(1, "MasterClient::DynamicReplicaCopyRevoke");
+    timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
+
+    auto result =
+        invoke_rpc<&WrappedMasterService::DynamicReplicaCopyRevoke, void>(
+            client_id_, key, tenant_id, dynamic_replication_lease_id,
+            dynamic_replication_version_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -3214,6 +3472,21 @@ tl::expected<void, ErrorCode> MasterClient::EvictDiskReplica(
 
     auto result = invoke_rpc<&WrappedMasterService::EvictDiskReplica, void>(
         client_id_, key, tenant_id, replica_type);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<bool, ErrorCode> MasterClient::EvictDiskReplicaIfCurrent(
+    const std::string& key, const std::string& tenant_id,
+    ReplicaType replica_type, ReplicaID expected_replica_id) {
+    ScopedVLogTimer timer(1, "MasterClient::EvictDiskReplicaIfCurrent");
+    timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
+                     ", replica_type=", replica_type,
+                     ", expected_replica_id=", expected_replica_id);
+
+    auto result =
+        invoke_rpc<&WrappedMasterService::EvictDiskReplicaIfCurrent, bool>(
+            client_id_, key, tenant_id, replica_type, expected_replica_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -3299,4 +3572,13 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
     return results;
 }
 
+tl::expected<void, ErrorCode> MasterClient::PublishGatherEndpoint(
+    const std::string& owner, const std::string& endpoint, bool remove) {
+    return invoke_rpc<&store::GatherReadDirectory::Publish, void>(
+        owner, endpoint, remove);
+}
+tl::expected<std::string, ErrorCode> MasterClient::ResolveGatherEndpoint(
+    const std::string& owner) {
+    return invoke_rpc<&store::GatherReadDirectory::Resolve, std::string>(owner);
+}
 }  // namespace mooncake

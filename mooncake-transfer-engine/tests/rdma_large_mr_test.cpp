@@ -53,9 +53,6 @@ using namespace mooncake;
 
 namespace mooncake {
 
-DEFINE_string(metadata_server, "127.0.0.1:2379",
-              "central metadata server for transfer engine");
-
 // Small max_mr_size so the >max_mr_size path is exercised without needing a
 // multi-GB allocation. Must be set before TransferEngine init (config reads
 // env).
@@ -214,6 +211,106 @@ TEST_F(RDMALargeMrTest, WriteWithSourceStraddlingChunkBoundary) {
     ASSERT_EQ(0, memcmp((char *)addr + kSourceOffset,
                         (char *)addr + kTargetOffset, kDataLength));
 }
+
+#if defined(USE_CUDA) || defined(USE_HIP)
+class RDMAGpuDmabufChunkTest : public ::testing::TestWithParam<size_t> {
+   protected:
+    std::unique_ptr<TransferEngine> engine;
+    void *gpu_allocation = nullptr;
+    void *gpu_addr = nullptr;
+
+    void SetUp() override {
+        int device_count = 0;
+        ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+        if (device_count == 0) GTEST_SKIP() << "No GPU available";
+        ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+#if defined(USE_CUDA)
+        ASSERT_TRUE(globalConfig().rdma_data_direct ||
+                    !globalConfig().with_nvidia_peermem)
+            << "Launch with WITH_NVIDIA_PEERMEM=0 or MC_RDMA_DATA_DIRECT=1 "
+               "so this test exercises DMA-BUF registration";
+#endif
+
+        engine = std::make_unique<TransferEngine>(true);
+        const char *env_meta = std::getenv("MC_METADATA_SERVER");
+        std::string metadata_server = env_meta ? env_meta : "P2PHANDSHAKE";
+        ASSERT_EQ(engine->init(metadata_server, "test_node_gpu_dmabuf_chunk"),
+                  0);
+        ASSERT_EQ(globalConfig().max_mr_size, kMaxMrSize)
+            << "Launch this test process with MC_MAX_MR_SIZE=" << kMaxMrSize;
+
+        ASSERT_EQ(cudaMalloc(&gpu_allocation, kBufferSize + 65536),
+                  cudaSuccess);
+        gpu_addr = static_cast<char *>(gpu_allocation) + GetParam();
+        ASSERT_EQ(engine->registerLocalMemory(gpu_addr, kBufferSize,
+                                              GPU_PREFIX + "0"),
+                  0);
+    }
+
+    void TearDown() override {
+        if (engine && gpu_addr) engine->unregisterLocalMemory(gpu_addr);
+        if (gpu_allocation) cudaFree(gpu_allocation);
+    }
+};
+
+// The allocation is split into multiple MRs. Before the fix, every chunk is
+// registered with the dma-buf offset of chunk 0. A loopback WRITE targeting
+// a later chunk therefore maps the wrong GPU pages, fails
+// registration/transfer, or completes without updating the requested
+// destination bytes.
+TEST_P(RDMAGpuDmabufChunkTest, LaterChunkUsesItsOwnDmabufOffset) {
+    const size_t kDataLength = 1ull << 20;
+    const size_t kTargetOffset = kBufferSize - kDataLength;
+    std::vector<char> source(kDataLength);
+    std::vector<char> result(kDataLength, 0);
+    for (size_t i = 0; i < source.size(); ++i)
+        source[i] = (char)('a' + (lrand48() % 26));
+
+    ASSERT_EQ(cudaMemcpy(gpu_addr, source.data(), kDataLength,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset((char *)gpu_addr + kTargetOffset, 0, kDataLength),
+              cudaSuccess);
+
+    auto batch_id = engine->allocateBatchID(1);
+    TransferRequest entry;
+    entry.opcode = TransferRequest::WRITE;
+    entry.length = kDataLength;
+    entry.source = gpu_addr;
+    entry.target_id = LOCAL_SEGMENT_ID;
+    entry.target_offset = (uint64_t)gpu_addr + kTargetOffset;
+    ASSERT_TRUE(engine->submitTransfer(batch_id, {entry}).ok());
+
+    TransferStatus status;
+    while (true) {
+        ASSERT_EQ(engine->getTransferStatus(batch_id, 0, status), Status::OK());
+        if (status.s != TransferStatusEnum::WAITING) break;
+    }
+    ASSERT_EQ(engine->freeBatchID(batch_id), Status::OK());
+    ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+
+    ASSERT_EQ(cudaMemcpy(result.data(), (char *)gpu_addr + kTargetOffset,
+                         kDataLength, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(result, source);
+}
+
+TEST_P(RDMAGpuDmabufChunkTest, RegistersInteriorGpuBuffers) {
+    ASSERT_EQ(engine->unregisterLocalMemory(gpu_addr), 0);
+    constexpr size_t length = (8ull << 20) + 1024;
+    const size_t offsets[] = {0, 1024, 4096, 65536, length};
+    for (size_t offset : offsets) {
+        auto *ptr = static_cast<char *>(gpu_addr) + offset;
+        ASSERT_EQ(engine->registerLocalMemory(ptr, length, GPU_PREFIX + "0"), 0)
+            << "offset=" << offset;
+        EXPECT_EQ(engine->unregisterLocalMemory(ptr), 0);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllocationOffsets, RDMAGpuDmabufChunkTest,
+                         ::testing::Values<size_t>(0, 1024));
+#endif
 
 }  // namespace mooncake
 

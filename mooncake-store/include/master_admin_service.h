@@ -24,14 +24,18 @@ class WrappedMasterService;
 
 class MasterAdminServer {
    public:
-    // metrics_log_interval_sec: period (seconds) of the admin metrics log
-    // thread, which emits both the "Master Admin Metrics" line and the
-    // periodic "VSegment Status" line. 0 falls back to
-    // kMetricReportIntervalSeconds; values are clamped to >= 1.
+    // A zero interval uses kMetricReportIntervalSeconds.
     MasterAdminServer(uint16_t http_port, bool enable_metric_reporting,
+                      std::string http_host = "0.0.0.0",
                       uint32_t metrics_log_interval_sec = 0);
+    MasterAdminServer(uint16_t http_port, bool enable_metric_reporting,
+                      uint32_t metrics_log_interval_sec)
+        : MasterAdminServer(http_port, enable_metric_reporting, "0.0.0.0",
+                            metrics_log_interval_sec) {}
 
     ~MasterAdminServer();
+
+    uint16_t port() const { return http_server_.port(); }
 
     bool Start();
 
@@ -82,6 +86,8 @@ class MasterAdminServer {
                               coro_http::coro_http_response& resp);
     void HandleHealth(coro_http::coro_http_request& req,
                       coro_http::coro_http_response& resp);
+    void HandleVersion(coro_http::coro_http_request& req,
+                       coro_http::coro_http_response& resp);
     void HandleRole(coro_http::coro_http_request& req,
                     coro_http::coro_http_response& resp);
     void HandleHaStatus(coro_http::coro_http_request& req,
@@ -98,6 +104,10 @@ class MasterAdminServer {
                                  coro_http::coro_http_response& resp);
     void HandleQuerySegment(coro_http::coro_http_request& req,
                             coro_http::coro_http_response& resp);
+    void HandleGetDfsShardCount(coro_http::coro_http_request& req,
+                                coro_http::coro_http_response& resp);
+    async_simple::coro::Lazy<void> HandleExpandDfsShards(
+        coro_http::coro_http_request& req, coro_http::coro_http_response& resp);
     void HandleCreateDrainJob(coro_http::coro_http_request& req,
                               coro_http::coro_http_response& resp);
     void HandleQueryDrainJob(coro_http::coro_http_request& req,
@@ -106,6 +116,8 @@ class MasterAdminServer {
                               coro_http::coro_http_response& resp);
     void HandleSegmentStatus(coro_http::coro_http_request& req,
                              coro_http::coro_http_response& resp);
+    void HandleSetSegmentStatus(coro_http::coro_http_request& req,
+                                coro_http::coro_http_response& resp);
     void HandleBatchQueryKeys(coro_http::coro_http_request& req,
                               coro_http::coro_http_response& resp);
     void HandleKvEventsStatus(coro_http::coro_http_request& req,
@@ -119,16 +131,35 @@ class MasterAdminServer {
     void HandleRemoveAll(coro_http::coro_http_request& req,
                          coro_http::coro_http_response& resp);
 
+    void HandleSoftPin(coro_http::coro_http_request& req,
+                       coro_http::coro_http_response& resp, bool unpin);
+
     void RegisterHandler();
+    void RefreshStorageMetrics() const;
 
     uint16_t http_port_;
+    std::string http_host_;
     bool enable_metric_reporting_ = false;
     uint64_t metrics_log_interval_sec_ = kMetricReportIntervalSeconds;
+    // Bitmask selecting which sections of the periodic "Master Admin Metrics"
+    // line are emitted. Read once from the MC_MASTER_METRICS_* environment
+    // variables; the bit layout matches MasterMetricsSection in
+    // master_metric_manager.h. Default = kOverview | kHa | kVsegment (bits 0,
+    // 5 and 6). Kept as a plain integer to avoid pulling the metric manager
+    // header in here.
+    uint32_t metrics_sections_{(1u << 0) | (1u << 5) | (1u << 6)};
     coro_http::coro_http_server http_server_;
     std::thread metric_report_thread_;
     std::atomic<bool> metric_report_running_{false};
     std::binary_semaphore metric_report_stop_sem_{0};
     std::atomic<bool> started_{false};
+    // Retained by each handler across its blocking operation and completion.
+    // Only one admin expansion may be pending, including disconnected requests.
+    std::shared_ptr<std::atomic<bool>> dfs_expansion_running_{
+        std::make_shared<std::atomic<bool>>(false)};
+    // Serializes storage projection with service-plane handoff so a refresh
+    // that sampled the old leader cannot publish after it becomes unavailable.
+    mutable std::mutex storage_metrics_refresh_mutex_;
     mutable std::mutex state_mutex_;
     ha::MasterRuntimeState state_{ha::MasterRuntimeState::kStarting};
     std::optional<ha::MasterView> leader_view_;

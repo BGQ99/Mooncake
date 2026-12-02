@@ -76,6 +76,55 @@ class FakeTransport final : public Transport {
     const char* getName() const override { return "fake"; }
 };
 
+// The scheduler owns physical grant completion. The classic batch counter
+// must not publish that grant as a user batch while the scheduler drains it.
+TEST(ScheduledSliceCompletionTest, PublishesOnlyTheSchedulerCounter) {
+    for (bool success : {true, false}) {
+        Transport::BatchDesc batch;
+        batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+        batch.batch_size = 1;
+        batch.task_list.resize(1);
+        auto& task = batch.task_list[0];
+        task.batch_id = batch.id;
+        task.scheduled = true;
+        task.slice_count = 1;
+        Transport::Slice slice{};
+        slice.task = &task;
+        slice.length = 7;
+        if (success)
+            slice.markSuccess();
+        else
+            slice.markFailed();
+        EXPECT_EQ(task.scheduled_completed_slices, 1U);
+        EXPECT_EQ(task.success_slice_count, success ? 1U : 0U);
+        EXPECT_EQ(task.failed_slice_count, success ? 0U : 1U);
+        EXPECT_EQ(task.transferred_bytes, success ? 7U : 0U);
+        EXPECT_EQ(batch.finished_task_count.load(), 0U);
+        EXPECT_EQ(batch.active_completion_callbacks.load(), 0U);
+        EXPECT_GT(slice.done_ts, 0);
+    }
+}
+
+TEST(ScheduledSliceCompletionTest, PreservesClassicBatchCompletion) {
+    Transport::BatchDesc batch;
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto& task = batch.task_list[0];
+    task.batch_id = batch.id;
+    task.slice_count = 1;
+    Transport::Slice slice{};
+    slice.task = &task;
+    slice.length = 7;
+    slice.markSuccess();
+    EXPECT_EQ(task.scheduled_completed_slices, 0U);
+    EXPECT_EQ(task.success_slice_count, 1U);
+    EXPECT_EQ(task.transferred_bytes, 7U);
+    EXPECT_EQ(batch.finished_task_count.load(), 1U);
+    EXPECT_EQ(batch.active_completion_callbacks.load(), 0U);
+    EXPECT_GT(slice.done_ts, 0);
+}
+
 class SchedulerCoreTest : public ::testing::Test {
    protected:
     FakeTransport transport;

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
@@ -11,12 +12,18 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include "ascii_string.h"
+#include "config/bucket_backend_config.h"
+#include "config/file_per_key_config.h"
+#include "config/offset_allocator_backend_config.h"
 #include "file_interface.h"
 #include "mutex.h"
 #include "offset_allocator/offset_allocator.h"
@@ -52,6 +59,10 @@ struct BucketMetadata {
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
+    // Index into BucketStorageBackend::disks_ identifying which disk holds
+    // this bucket's files. Not serialized: Init() re-derives it from the disk
+    // the .meta file was found on.
+    int disk_index = 0;
 
     // Runtime-only (not serialized): bytes marked removed via MarkRemoved.
     // Drives GC candidate selection (compact when deleted_bytes_ > 0).
@@ -76,6 +87,7 @@ struct BucketMetadata {
           tombstones(other.tombstones),
           inflight_reads_(0),
           last_access_ns_(0),
+          disk_index(other.disk_index),
           deleted_bytes_(0),
           compacting_(false),
           generation_(0) {}
@@ -89,6 +101,7 @@ struct BucketMetadata {
           tombstones(std::move(other.tombstones)),
           inflight_reads_(0),
           last_access_ns_(0),
+          disk_index(other.disk_index),
           deleted_bytes_(0),
           compacting_(false),
           generation_(0) {}
@@ -100,6 +113,9 @@ struct BucketMetadata {
             data_size = other.data_size;
             keys = other.keys;
             metadatas = other.metadatas;
+            // disk_index routes file paths, so it is part of the bucket's
+            // identity rather than ephemeral runtime state: it must be copied.
+            disk_index = other.disk_index;
             tombstones = other.tombstones;
             // Don't copy runtime state
         }
@@ -113,6 +129,7 @@ struct BucketMetadata {
             data_size = other.data_size;
             keys = std::move(other.keys);
             metadatas = std::move(other.metadatas);
+            disk_index = other.disk_index;
             tombstones = std::move(other.tombstones);
             // Don't move runtime state
         }
@@ -190,125 +207,13 @@ enum class StorageBackendType {
     kFilePerKey,
     kBucket,
     kOffsetAllocator,
-    kDistributed
+    kDistributed,
+    kNvmeKv
 };
 
 static constexpr size_t kKB = 1024;
 static constexpr size_t kMB = kKB * 1024;
 static constexpr size_t kGB = kMB * 1024;
-
-struct FilePerKeyConfig {
-    std::string fsdir = "file_per_key_dir";  // Subdirectory name
-
-    bool enable_eviction = true;  // Enable eviction for storage
-
-    bool Validate() const;
-
-    static FilePerKeyConfig FromEnvironment();
-};
-
-enum class BucketEvictionPolicy {
-    NONE,  // No eviction (default)
-    FIFO,  // Evict oldest bucket first (by creation order)
-    LRU,   // Evict least recently read bucket first
-};
-
-struct BucketBackendConfig {
-    int64_t bucket_size_limit =
-        256 * kMB;  // Max total size of a single bucket (256 MB)
-
-    int64_t bucket_keys_limit = 500;  // Max number of keys allowed in a single
-                                      // bucket, required by bucket backend only
-
-    BucketEvictionPolicy eviction_policy =
-        BucketEvictionPolicy::NONE;  // Eviction strategy
-
-    int64_t max_total_size = 0;  // 0 = unlimited; evict when total_size_
-                                 // exceeds this threshold (bytes)
-
-    bool disable_ssd_eviction =
-    false;  // Force disable eviction regardless of
-    // eviction_policy. Set via
-    // MOONCAKE_OFFLOAD_DISABLE_SSD_EVICTION.
-
-    // --- Explicit-delete-only GC config ---
-    // Enable background tombstone compaction GC.
-    bool gc_enable = true;
-    // GC scan interval in milliseconds.
-    int64_t gc_interval_ms = 1000;
-    // Compact a bucket when deleted bytes / bucket data size >= this ratio.
-    double gc_deleted_ratio = 0.25;
-    // Trigger GC when total_size / max_total_size >= this ratio.
-    double gc_high_watermark_ratio = 0.90;
-    // Max old buckets collected per GC round for cross-bucket merge.
-    int64_t gc_max_buckets_per_round = 1;
-    // Enable cross-bucket merge compaction (collect live keys from multiple
-    // tombstone buckets into one new bucket). When false, each bucket is
-    // compacted independently (no merge).
-    bool gc_merge_enable = true;
-
-    bool Validate() const;
-
-    static BucketBackendConfig FromEnvironment();
-};
-
-enum class OffsetEvictionPolicy {
-    NONE,  // No eviction
-    FIFO,  // Evict oldest key first (by insertion order)
-    LRU,   // Approximate LRU via cross-shard sampling (phase 2)
-};
-
-enum class OffsetPersistMode {
-    kDisabled,  // No persistence (default)
-    kRelaxed,   // Periodic checkpoint
-    kStrict,    // Every BatchOffload is durable
-};
-
-struct OffsetAllocatorBackendConfig {
-    OffsetEvictionPolicy eviction_policy = OffsetEvictionPolicy::NONE;
-
-    // Watermark thresholds: eviction triggers when total_size_ exceeds high,
-    // drives down to low. 0 = auto-resolved in Init() from ratios.
-    int64_t high_watermark_bytes = 0;
-    int64_t low_watermark_bytes = 0;
-    double high_ratio = 0.90;
-    double low_ratio = 0.80;
-
-    // Key-count watermarks (symmetric with byte watermarks).
-    // high triggers eviction, drives down to low.
-    int64_t high_watermark_keys = 0;
-    int64_t low_watermark_keys = 0;
-    double keys_high_ratio = 0.95;
-    double keys_low_ratio = 0.90;
-
-    // Eviction caps
-    size_t max_evict_per_offload = 4096;
-    size_t fallback_evict_batch = 16;
-
-    // Allocator node capacity override.
-    // 0 = auto-derived from capacity_ / kMinObjectSize (capped at RAM budget).
-    // Must be <= UINT32_MAX (OffsetAllocator::create takes uint32
-    // max_capacity).
-    int64_t max_capacity_nodes = 0;
-
-    bool Validate() const;
-
-    static OffsetAllocatorBackendConfig FromEnvironment();
-
-    // ---- Persistence settings ----
-    OffsetPersistMode persist_mode = OffsetPersistMode::kDisabled;
-    int64_t persist_interval_seconds = 60;
-
-    // ---- Record integrity ----
-    // When true (default), every written record carries a CRC-32C over
-    // header-prefix + key + value (RecordHeader::kFlagHasCrc), verified
-    // once on recovery.  Disable only when torn writes are otherwise
-    // impossible (kStrict mode on storage that honors fsync ordering,
-    // e.g. power-loss-protected NVMe) or when values never pass through
-    // the CPU (future DMA/GDS writers): unchecksummed records are then
-    // validated by checkpoint ordering (seq guard) alone.
-    bool enable_record_crc = true;
-};
 
 // ===== Persistence metadata structures =====
 
@@ -338,15 +243,38 @@ YLT_REFL(OffsetAllocatorPersistedMetadata, version, allocator_state, insert_seq,
 // records cannot be parsed with the current record layout.
 inline constexpr uint32_t kOffsetAllocatorPersistVersion = 3;
 
+// The disk roots a deployment spans, derived from the authoritative
+// storage_filepath rather than the FileStorageConfig::storage_paths cache:
+// callers that overwrite storage_filepath after FromEnvironment() leave that
+// cache stale. Never empty, so its size is safe to use as a divisor. Empty
+// entries are kept so that BucketStorageBackend::Init() can reject them
+// rather than silently running on fewer disks.
+inline std::vector<std::string> ResolveOffloadDiskPaths(
+    const std::string& storage_filepath) {
+    const std::vector<std::string_view> tokens =
+        SplitAsciiList(storage_filepath, ',', /*keep_empty=*/true);
+    return std::vector<std::string>(tokens.begin(), tokens.end());
+}
+
 struct FileStorageConfig {
     // type of the storage backend
     StorageBackendType storage_backend_type = StorageBackendType::kBucket;
 
-    // Path where data files are stored on disk
+    // Path where data files are stored on disk. May be a comma-separated
+    // list of roots to spread bucket files across several disks.
     std::string storage_filepath = "/data/file_storage";
+
+    // storage_filepath expanded into individual roots, populated by
+    // FromEnvironment(). Always length >= 1; a single path yields length 1.
+    // This is a derived cache: callers that overwrite storage_filepath after
+    // FromEnvironment() leave it stale, so anything that must agree with the
+    // actual storage location re-derives it from storage_filepath instead.
+    std::vector<std::string> storage_paths;
 
     // Size of the local client-side buffer (used for caching or batching)
     int64_t local_buffer_size = 1280 * kMB;  // ~1.2 GB
+
+    int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations
     int64_t scanmeta_iterator_keys_limit =
@@ -367,6 +295,9 @@ struct FileStorageConfig {
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
+    // DFS control-plane mode. Enabled for filesystem-mode distributed storage
+    // and KVCS; other object stores use the regular offload control plane.
+    bool enable_dfs = false;
     // Proactively evict local disk objects from the heartbeat thread once
     // backend usage crosses the high watermark.
     bool enable_disk_watermark_eviction = true;
@@ -388,6 +319,16 @@ struct FileStorageConfig {
      * @return FileStorageConfig with values from env or defaults
      */
     static FileStorageConfig FromEnvironment();
+};
+
+// A window inside one stored value. `offset` is relative to the value, not
+// the file. `slice` is the destination for `slice.size` bytes starting at
+// `offset`. `object_size` is the full value length when the caller knows it;
+// 0 means `slice.size` is the whole value.
+struct StorageValueSpan {
+    uint64_t offset = 0;
+    uint64_t object_size = 0;
+    Slice slice;
 };
 
 struct StorageReadStats {
@@ -415,7 +356,9 @@ class ScopedStorageReadStats {
 
 class StorageBackendInterface {
    public:
-    StorageBackendInterface(const FileStorageConfig& file_storage_config);
+    explicit StorageBackendInterface(const FileStorageConfig& config)
+        : file_storage_config_(config) {}
+    virtual ~StorageBackendInterface() = default;
 
     using EvictionHandler = std::function<tl::expected<void, ErrorCode>(
         const std::vector<std::string>& evicted_keys)>;
@@ -432,7 +375,25 @@ class StorageBackendInterface {
     virtual tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) = 0;
 
+    // Reads a byte window of each value. The default reads the whole value
+    // and copies the window. Backends that can seek override this so a layer
+    // read does not load the rest of the object.
+    virtual tl::expected<void, ErrorCode> BatchLoadSpans(
+        std::unordered_map<std::string, StorageValueSpan>& spans);
+
     virtual tl::expected<bool, ErrorCode> IsExist(const std::string& key) = 0;
+
+    /**
+     * @brief Returns the stored data size for a key, or std::nullopt when the
+     * key is unknown (or the backend cannot answer cheaply). Used by SSD
+     * prefetch to size the staging allocation from authoritative local
+     * metadata instead of trusting a remote caller's hint.
+     */
+    virtual std::optional<int64_t> GetObjectDataSize(
+        const std::string& key) const {
+        (void)key;
+        return std::nullopt;
+    }
 
     virtual tl::expected<bool, ErrorCode> IsEnableOffloading() = 0;
 
@@ -454,6 +415,11 @@ class StorageBackendInterface {
         std::function<bool(const std::string& key)> /* predicate */) {
         // Default: no-op (no test failures injected)
     }
+
+    // Receives each failed disk syscall's errno and name, on the I/O thread.
+    // Set before any I/O starts; backends without errno reporting ignore it.
+    using DiskErrorObserver = std::function<void(int err, const char* op)>;
+    virtual void SetDiskErrorObserver(DiskErrorObserver /* observer */) {}
 
     // Mark a key as removed (tombstone) for explicit-delete-only GC.
     // Default no-op: only BucketStorageBackend implements tombstone + GC.
@@ -631,7 +597,8 @@ class StorageBackend {
      */
     tl::expected<void, ErrorCode> LoadObject(const std::string& path,
                                              std::vector<Slice>& slices,
-                                             int64_t length);
+                                             int64_t length,
+                                             int64_t file_offset = 0);
 
     /**
      * @brief Loads an object as a string
@@ -717,6 +684,7 @@ class StorageBackend {
     FileRecord PopFileToEvictByFIFO();
 
     void RestoreFileToWriteQueueFront(const FileRecord& record);
+    void RestoreFileToWriteQueue(const FileRecord& record, bool to_front);
 
     tl::expected<void, ErrorCode> DeleteEvictedFile(const FileRecord& record);
 
@@ -909,6 +877,32 @@ class StorageBackendAdaptor : public StorageBackendInterface {
     };
 };
 
+// Per-disk accounting for BucketStorageBackend's multi-disk support. All
+// fields are guarded by BucketStorageBackend::mutex_ via the disks_ container;
+// the disk paths live in the separate, lock-free disk_paths_ because the write
+// and delete paths need them without holding the lock.
+//
+// The quota bookkeeping is per-disk rather than global: a write reserved on
+// one disk must not count against another disk's quota, or that disk would
+// evict to make room for bytes it will never receive.
+struct DiskState {
+    int64_t max_total_size = 0;
+    int64_t total_size = 0;
+    int64_t pending_write_size = 0;
+    int64_t pending_eviction_size = 0;
+    // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
+    // buckets_ alone is not enough once buckets live on several disks, since
+    // its begin() may point at a bucket on a different disk.
+    std::set<int64_t> fifo_index;
+    // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
+    // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
+    std::set<std::pair<int64_t, int64_t>> lru_index;
+    // Cached result of ActualDiskBytesUsedLocked() for this disk and when it
+    // was taken. Per-disk because each root is scanned on its own.
+    int64_t cached_disk_bytes = -1;
+    std::chrono::steady_clock::time_point cached_disk_bytes_at;
+};
+
 class BucketStorageBackend : public StorageBackendInterface {
    public:
     BucketStorageBackend(const FileStorageConfig& file_storage_config_,
@@ -953,6 +947,9 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
+    tl::expected<void, ErrorCode> BatchLoadSpans(
+        std::unordered_map<std::string, StorageValueSpan>& spans) override;
+
     /**
      * @brief Retrieves the list of object keys belonging to a specific bucket.
      * @param bucket_id The unique identifier of the bucket to query.
@@ -978,6 +975,13 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<bool, ErrorCode> IsExist(const std::string& key) override;
 
     /**
+     * @brief Returns the data size recorded in the in-memory bucket index,
+     * or std::nullopt when the key is unknown.
+     */
+    std::optional<int64_t> GetObjectDataSize(
+        const std::string& key) const override;
+
+    /**
      * @brief Scan existing object metadata from storage and report via handler.
      * @param handler Callback invoked with a batch of keys and metadatas.
      * @return tl::expected<void, ErrorCode> indicating operation status.
@@ -990,6 +994,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ResetScanIterator() override {
         MutexLocker locker(&iterator_mutex_);
         next_bucket_ = -1;
+    }
+
+    void SetDiskErrorObserver(DiskErrorObserver observer) override {
+        disk_error_observer_ = std::move(observer);
     }
 
     /**
@@ -1008,13 +1016,30 @@ class BucketStorageBackend : public StorageBackendInterface {
      * (bytes).
      * @param buckets_keys Output: bucketized keys; each inner vector is a
      * bucket.
+     * @param deferred_keys Optional output: keys moved to the internal
+     * ungrouped pool this call (the tail partial bucket). These keys are NOT
+     * in buckets_keys now. FileStorage replays carried keys on the next pass,
+     * which may emit a partial bucket; empty backend input does not flush. The
+     * caller must keep their offload tasks alive across the deferral — a key
+     * re-emitted from the pool arrives without a task otherwise
+     * (neuralwatt: the silent deferred-tail loss, upstream #3006).
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> AllocateOffloadingBuckets(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
-        std::vector<std::vector<std::string>>& buckets_keys);
+        std::vector<std::vector<std::string>>& buckets_keys,
+        std::vector<std::string>* deferred_keys = nullptr);
 
     void ClearUngroupedOffloadingObjects();
+
+    /**
+     * @brief Remove a single key from the ungrouped (deferred) pool.
+     * Used when a deferred key is re-drained before re-emission: the caller
+     * discards the pooled copy (stale size) so the freshly drained entry
+     * flows through grouping as new input with current size accounting.
+     * @return true if the key was present and removed.
+     */
+    bool RemoveUngroupedOffloadingObject(const std::string& key);
 
     size_t UngroupedOffloadingObjectsSize() const;
 
@@ -1093,6 +1118,9 @@ class BucketStorageBackend : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    tl::expected<void, ErrorCode> ReadBucketValues(
+        std::unordered_map<std::string, StorageValueSpan>& spans,
+        bool require_exact_size);
     // --- Background GC ---
     // Background GC thread entry point.
     void GCThreadFunc();
@@ -1101,7 +1129,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     void WaitForInflightReads(std::shared_ptr<BucketMetadata> bucket);
 
     // Delete .bucket and .meta files for a bucket_id, ignore missing.
-    void DeleteBucketFiles(int64_t bucket_id);
+    void DeleteBucketFiles(int64_t bucket_id, int disk_index);
 
     // GC thread lifecycle members
     std::atomic<bool> gc_running_{false};
@@ -1115,29 +1143,47 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<iovec>& iovs,
         std::vector<StorageObjectMetadata>& metadatas);
 
+    // BuildBucket for bucket_backend_config_.aligned_direct_write: every
+    // iovec starts and ends on a 4 KiB boundary of the file. The copied
+    // bytes live in a per-thread buffer that stays valid until the next
+    // call on the same thread.
+    tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
+    BuildAlignedDirectBucket(
+        int64_t bucket_id,
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        std::vector<iovec>& iovs,
+        std::vector<StorageObjectMetadata>& metadatas);
+
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-        std::vector<iovec>& iovs);
+        std::vector<iovec>& iovs, int disk_index);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
-        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata);
+        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
+        int disk_index);
 
     tl::expected<void, ErrorCode> LoadBucketMetadata(
-        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata);
+        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
+        int disk_index);
 
     tl::expected<int64_t, ErrorCode> CreateBucketId();
 
     tl::expected<std::string, ErrorCode> GetBucketMetadataPath(
-        int64_t bucket_id);
+        int64_t bucket_id, int disk_index) const;
 
-    tl::expected<std::string, ErrorCode> GetBucketDataPath(int64_t bucket_id);
+    tl::expected<std::string, ErrorCode> GetBucketDataPath(
+        int64_t bucket_id, int disk_index) const;
 
+    // direct_write (Write only): an aligned direct bucket data file, opened
+    // for O_DIRECT where the file system allows it.
     tl::expected<std::unique_ptr<StorageFile>, ErrorCode> OpenFile(
-        const std::string& path, FileMode mode) const;
+        const std::string& path, FileMode mode,
+        bool direct_write = false) const;
 
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
-        std::vector<std::vector<std::string>>& buckets_keys);
+        std::vector<std::vector<std::string>>& buckets_keys,
+        std::vector<std::string>* deferred_keys = nullptr);
 
     tl::expected<void, ErrorCode> HandleNext(
         const std::function<
@@ -1150,8 +1196,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @brief Remove any remaining data and metadata files for a bucket.
      * Used by write rollback and startup recovery of incomplete buckets.
      * @param bucket_id The bucket ID whose files should be deleted.
+     * @param disk_index The disk holding the bucket's files.
      */
-    void CleanupOrphanedBucket(int64_t bucket_id);
+    void CleanupOrphanedBucket(int64_t bucket_id, int disk_index);
 
     /**
      * @brief Rollback a committed bucket from the local index when
@@ -1164,33 +1211,75 @@ class BucketStorageBackend : public StorageBackendInterface {
      *
      * @param bucket_id The bucket ID to roll back.
      * @param keys The keys that were committed.
+     * @param disk_index The disk the bucket was written to.
      */
     void RollbackCommittedBucket(int64_t bucket_id,
-                                 const std::vector<std::string>& keys);
+                                 const std::vector<std::string>& keys,
+                                 int disk_index);
 
     // Holds eviction state between PrepareEviction and FinalizeEviction.
     // PrepareEviction removes buckets from metadata maps and returns this.
     // FinalizeEviction removes persisted metadata, waits for in-flight reads,
     // and then deletes the data files.
     struct PendingEviction {
-        std::vector<std::string> keys;  // All keys in evicted buckets
+        std::vector<std::string> keys;  // Keys the eviction removed from the
+                                        // index (matched set; skipped
+                                        // duplicates are never re-pointed)
         std::vector<std::pair<int64_t, std::shared_ptr<BucketMetadata>>>
             buckets;  // (bucket_id, metadata) for file deletion
         std::vector<std::string> write_keys;
+        // Duplicates bypassed instead of failing the batch: already
+        // persisted, or being persisted by a concurrent offload. The
+        // commit phase must skip these (idempotent Put semantics).
+        std::vector<std::string> skipped_keys;
         int64_t evicted_size = 0;
         int64_t write_size = 0;
+        // Disk this reservation belongs to. PrepareEviction picks it before
+        // reserving anything, and every Restore/Commit/Release step credits
+        // that same disk's counters. -1 only ever survives on a default-
+        // constructed instance, which indexes no disk.
+        int disk_index = -1;
     };
 
     /**
      * @brief Phase 1 of eviction: under exclusive lock, select and remove
-     * oldest buckets (FIFO) until total_size_ + required_size <=
-     * max_total_size. The removed buckets are returned for later file deletion.
-     * Does nothing if eviction_policy == NONE or max_total_size == 0.
+     * oldest buckets (FIFO) on one disk until that disk's total_size +
+     * required_size <= its max_total_size. The removed buckets are returned
+     * for later file deletion. Does nothing if eviction_policy == NONE or the
+     * disk's max_total_size == 0.
+     *
+     * Disk selection happens here, inside the same exclusive critical section
+     * that reserves the write and evicts, so a concurrent writer cannot pick
+     * the same disk and observe stale free space. The chosen disk is reported
+     * back in PendingEviction::disk_index.
+     *
      * @param required_size Size of the incoming bucket to be written.
-     * @return PendingEviction with all keys and bucket metadata removed.
+     * @param write_keys Keys of the incoming bucket; empty for callers that
+     *        only drive eviction (they pass the drain amount as
+     *        @p required_size).
+     * @param disk_hint Restrict selection to this disk (>= 0). Used by
+     *        watermark eviction, which drives one disk at a time.
+     * @return PendingEviction with all keys and bucket metadata removed;
+     *         NO_AVAILABLE_DISK if no disk can hold the incoming bucket;
+     *         FILE_WRITE_FAIL if the quota is still exceeded afterwards.
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
-        int64_t required_size, const std::vector<std::string>& write_keys = {});
+        int64_t required_size, const std::vector<std::string>& write_keys = {},
+        int disk_hint = -1);
+
+    /**
+     * @brief Pick the disk that should receive an incoming bucket.
+     * Must be called with mutex_ held (exclusive).
+     *
+     * Round-robin, deliberately not "most free space wins": once the disks
+     * fill up and eviction kicks in, the disk that was just evicted from
+     * regains headroom and would win every comparison, so the other disks
+     * would stay full and frozen forever.
+     *
+     * @param required_size Bytes the disk must be able to hold.
+     * @return disk index, or NO_AVAILABLE_DISK if no disk qualifies.
+     */
+    tl::expected<int, ErrorCode> SelectDiskForWrite(int64_t required_size);
 
     void RestorePreparedEviction(PendingEviction&& pending);
 
@@ -1203,13 +1292,33 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ReleasePreparedWriteLocked(const PendingEviction& pending);
 
     /**
-     * @brief Select the next bucket to evict according to the configured
-     * eviction policy. Must be called with mutex_ held (exclusive).
+     * @brief Select the next bucket to evict on the given disk, according to
+     * the configured eviction policy. Must be called with mutex_ held
+     * (exclusive).
+     * @param disk_index Restricts candidates to buckets on this disk.
      * @return Iterator into buckets_ pointing at the candidate, or
-     *         buckets_.end() if no candidate is available.
+     *         buckets_.end() if that disk has no candidate.
      */
     std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
-    SelectEvictionCandidate();
+    SelectEvictionCandidate(int disk_index);
+
+    /**
+     * @brief Actual on-disk bytes of one disk's offload directory, measured
+     *        by summing real file allocation (stat st_blocks * 512) over every
+     *        file under that disk's root.
+     *
+     * This is ground truth — the same block-based accounting kubelet uses for
+     * emptyDir sizeLimit — so it captures bucket files that linger after their
+     * objects are logically evicted (which the in-memory total_size misses).
+     * max_physical_bytes is a per-disk cap: each root sits on its own device
+     * (or its own emptyDir quota), so scanning and capping them together would
+     * make one busy disk reject writes on an idle one.
+     * Result is cached for bucket_backend_config_.disk_scan_cache_ms to bound
+     * the scan cost regardless of offload rate. Caller must hold mutex_.
+     *
+     * @param disk_index The disk whose root is scanned.
+     */
+    int64_t ActualDiskBytesUsedLocked(int disk_index) const;
 
     /**
      * @brief Phase 2 of eviction: delete persisted metadata for each evicted
@@ -1232,7 +1341,73 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<std::shared_ptr<StorageFile>, ErrorCode> GetFileInstance()
         const;
 
+    // Test-only: number of entries in the LRU eviction index, summed over
+    // every disk.
+    size_t GetLruIndexSizeForTest() const {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        size_t size = 0;
+        for (const auto& disk : disks_) {
+            size += disk.lru_index.size();
+        }
+        return size;
+    }
+
+    // Test-only: effective per-disk quota after Init() has applied defaults.
+    // The quota is otherwise observable only by filling a device.
+    std::vector<int64_t> DiskQuotasForTest() const {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        std::vector<int64_t> quotas;
+        quotas.reserve(disks_.size());
+        for (const auto& disk : disks_) {
+            quotas.push_back(disk.max_total_size);
+        }
+        return quotas;
+    }
+
+    // Test-only: inject datasync failure in WriteBucket to verify orphan
+    // cleanup. SetDatasyncFailureForTest(true) makes WriteBucket fail its
+    // datasync call and immediately call CleanupOrphanedBucket.
+    void SetDatasyncFailureForTest(bool enabled) {
+        test_datasync_failure_.store(enabled, std::memory_order_relaxed);
+    }
+
+    // Test-only: bytes the last aligned direct bucket copied (key blocks,
+    // partial value blocks, unaligned values).
+    size_t GetLastAlignedCopyBytesForTest() const {
+        return last_aligned_copy_bytes_.load(std::memory_order_relaxed);
+    }
+
+    // Test-only: open aligned direct bucket files as on a file system that
+    // refuses O_DIRECT.
+    void SetDirectIOUnavailableForTest(bool unavailable) {
+        test_direct_io_unavailable_.store(unavailable,
+                                          std::memory_order_relaxed);
+    }
+
    private:
+    void NotifyDiskError(int err, const char* op) const {
+        if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
+    }
+
+    DiskErrorObserver disk_error_observer_;
+
+    /**
+     * @brief Take the exclusive owner lock on every disk root.
+     *
+     * A client that shares any one disk with another live client would
+     * collide with it on that disk's bucket files, so every root is locked.
+     * On failure, locks already taken are released.
+     *
+     * @return OK on success; FILE_OPEN_FAIL if a root cannot be created, its
+     *         lock file cannot be opened, or another live client holds it.
+     */
+    tl::expected<void, ErrorCode> AcquireDiskOwnerLocks();
+
+    void ReleaseDiskOwnerLocks();
+
+    std::atomic<bool> test_datasync_failure_{false};
+    std::atomic<size_t> last_aligned_copy_bytes_{0};
+    std::atomic<bool> test_direct_io_unavailable_{false};
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 
@@ -1246,14 +1421,12 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     std::atomic<bool> initialized_{false};
     std::optional<BucketIdGenerator> bucket_id_generator_;
+    // One flock per disk root, held for process lifetime after Init();
+    // enforces one live client per storage path (#3528).
+    std::vector<int> owner_lock_fds_;
     static constexpr const char* BUCKET_DATA_FILE_SUFFIX = ".bucket";
     static constexpr const char* BUCKET_METADATA_FILE_SUFFIX = ".meta";
 
-    // Aligned buffer for O_DIRECT I/O operations
-    // We use a fixed-size buffer to avoid frequent allocations
-    static constexpr size_t kAlignedBufferSize = 32 * 1024 * 1024;  // 16MB
-    std::unique_ptr<void, void (*)(void*)> aligned_io_buffer_{nullptr,
-                                                              [](void*) {}};
     /**
      * @brief A shared mutex to protect concurrent access to metadata.
      *
@@ -1261,24 +1434,28 @@ class BucketStorageBackend : public StorageBackendInterface {
      * metadata members:
      * - object_bucket_map_: maps object keys to bucket IDs
      * - buckets_: ordered map of bucket ID to bucket metadata
-     * - total_size_: cumulative data size of all stored objects
+     * - disks_: per-disk quota accounting and eviction indexes
      */
     mutable SharedMutex mutex_;
     mutable Mutex iterator_mutex_;
-    std::string storage_path_;
-    int64_t total_size_ GUARDED_BY(mutex_) = 0;
+    // Storage root of each disk. Populated by the constructor and normalised
+    // by Init() under mutex_; never mutated afterwards, so the write and
+    // delete paths can resolve file paths without holding the lock.
+    std::vector<std::string> disk_paths_;
+    // Per-disk quotas, accounting and eviction indexes, indexed in lockstep
+    // with disk_paths_. Never resized after construction.
+    mutable std::vector<DiskState> GUARDED_BY(mutex_) disks_;
+    // Round-robin cursor for SelectDiskForWrite: the disk to try first on the
+    // next write.
+    int rr_cursor_ GUARDED_BY(mutex_) = 0;
     std::unordered_map<std::string, StorageObjectMetadata> GUARDED_BY(mutex_)
         object_bucket_map_;
+    // Reserved key sets stay global: key uniqueness is a property of the whole
+    // backend, not of one disk.
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_eviction_keys_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
-    int64_t pending_eviction_size_ GUARDED_BY(mutex_) = 0;
-    int64_t pending_write_size_ GUARDED_BY(mutex_) = 0;
     std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(
         mutex_) buckets_;
-    // LRU eviction index: ordered set of {last_access_ns_, bucket_id}.
-    // Maintained lazily — reads update last_access_ns_ atomically without
-    // touching this index; SelectEvictionCandidate() repairs stale entries.
-    std::set<std::pair<int64_t, int64_t>> GUARDED_BY(mutex_) lru_index_;
     int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
     BucketBackendConfig bucket_backend_config_;
 
@@ -1345,6 +1522,9 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
+
+    tl::expected<void, ErrorCode> BatchLoadSpans(
+        std::unordered_map<std::string, StorageValueSpan>& spans) override;
 
     /**
      * @brief Checks whether an object with the specified key exists in the
@@ -1527,6 +1707,10 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
+    tl::expected<void, ErrorCode> ReadOffsetValues(
+        std::unordered_map<std::string, StorageValueSpan>& spans,
+        bool require_exact_size);
+
     // Maximum key length accepted by BatchOffload and trusted on recovery.
     // Write-side enforcement (BatchOffload) and recovery-side validation
     // (RebuildShardMapsFromAllocator) must agree on this bound.

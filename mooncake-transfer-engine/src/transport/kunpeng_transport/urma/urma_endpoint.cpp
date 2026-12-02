@@ -19,7 +19,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include "config.h"
@@ -27,6 +29,7 @@
 #include "common/serialization.h"
 #include "mooncake_logging.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
+#include "transport/kunpeng_transport/urma/bonding_policy.h"
 #include "transport/kunpeng_transport/urma/urma_eid.h"
 #define SPDIAG_PERF_DEF_FILE "mooncake_perf_points.def"
 #define SPDIAG_PROGRAM_NAME "mooncake_store"
@@ -34,6 +37,19 @@
 #include "transport/kunpeng_transport/ub_diagnostics.h"
 
 namespace mooncake {
+namespace {
+std::chrono::steady_clock::time_point UrmaDiagnosticNow() {
+    // Uncorrelated setup callbacks have no stable sampling ID. At nonzero
+    // rates keep their start/end clock pair consistent; zero still skips both.
+    const auto trace_id = mooncake::logging::CurrentTraceId();
+    return mooncake::logging::HiFreqLogSampleRate() > 0 &&
+                   (trace_id == 0 ||
+                    mooncake::logging::ShouldSampleHiFreqLog(trace_id)) &&
+                   mooncake::logging::ShouldLog(google::INFO)
+               ? std::chrono::steady_clock::now()
+               : std::chrono::steady_clock::time_point{};
+}
+}  // namespace
 namespace {
 
 constexpr uint64_t kNumaAffinitySampleInterval = 10000;
@@ -46,12 +62,16 @@ std::atomic<bool> g_urma_runtime_owned{false};
 // default because driver-side volume is unbounded and would flood the
 // application log. Levels follow urma_vlog_level_t (syslog style):
 //   0-3 (EMERG/ALERT/CRIT/ERR) -> ERROR, 4-5 (WARNING/NOTICE) -> WARNING,
-//   6 (INFO) -> INFO, 7 (DEBUG) -> VLOG(1) (not persisted by default).
+//   6 (INFO) -> INFO, 7 (DEBUG) -> MC_VLOG(1) (not persisted by default).
 
 // emit one liburma log line into glog, mapping urma_vlog_level_t (syslog
 // style) onto glog severities. glog's LOG macros are thread-safe; callbacks
 // may be invoked from arbitrary library/driver worker threads.
 void UrmaLogEmit(int level, const char *msg) {
+    if (level >= 6 && (!mooncake::logging::ShouldSampleHiFreqLog(
+                           mooncake::logging::CurrentTraceId()) ||
+                       !mooncake::logging::ShouldLog(google::INFO)))
+        return;
     const char *text = msg ? msg : "";
     // Trim the trailing newline liburma appends: glog adds its own.
     const size_t len = strlen(text);
@@ -69,10 +89,10 @@ void UrmaLogEmit(int level, const char *msg) {
             LOG(WARNING) << "URMA: " << line;
             break;
         case 6:
-            LOG(INFO) << "URMA: " << line;
+            MC_LOG(INFO) << "URMA: " << line;
             break;
         default:
-            VLOG(1) << "URMA: " << line;
+            MC_VLOG(1) << "URMA: " << line;
             break;
     }
 }
@@ -102,6 +122,16 @@ bool UrmalogRedirectEnabledByEnv() {
     if (!value || !*value) return false;
     const std::string_view sv(value);
     return sv == "1" || sv == "on" || sv == "true" || sv == "yes";
+}
+
+bool UrmaSliceChipDiagnosticsEnabledByEnv() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MC_UB_SLICE_CHIP_DIAG");
+        if (!value || !*value) return false;
+        const std::string_view sv(value);
+        return sv == "1" || sv == "on" || sv == "true" || sv == "yes";
+    }();
+    return enabled;
 }
 
 }  // namespace
@@ -159,9 +189,30 @@ static const char* transModeToString(urma_transport_mode_t mode) {
 static const char* bondingModeToString(int mode) {
     switch (mode) {
         case BONDP_BONDING_MODE_STANDALONE: return "STANDALONE";
+        case BONDP_BONDING_MODE_ACTIVE_BACKUP: return "ACTIVE-BACKUP";
         case BONDP_BONDING_MODE_BALANCE:    return "BALANCE";
         default:                            return "UNKNOWN";
     }
+}
+
+static bondp_bonding_mode_t resolveBondingMode(UrmaBondingMode mode,
+                                               bool multipath) {
+    switch (mode) {
+        case UrmaBondingMode::kBalance: return BONDP_BONDING_MODE_BALANCE;
+        case UrmaBondingMode::kStandalone:
+            return BONDP_BONDING_MODE_STANDALONE;
+        case UrmaBondingMode::kActiveBackup:
+            return BONDP_BONDING_MODE_ACTIVE_BACKUP;
+        case UrmaBondingMode::kAuto:
+            return multipath ? BONDP_BONDING_MODE_BALANCE
+                             : BONDP_BONDING_MODE_STANDALONE;
+    }
+    return BONDP_BONDING_MODE_STANDALONE;
+}
+
+static bondp_bonding_level_t resolveBondingLevel(UrmaBondingLevel level) {
+    return level == UrmaBondingLevel::kIodie ? BONDP_BONDING_LEVEL_IODIE
+                                             : BONDP_BONDING_LEVEL_PORT;
 }
 
 static const char* bondingLevelToString(int level) {
@@ -207,6 +258,9 @@ std::string UrmaContext::toString() {
 }
 
 int UrmaContext::getAsyncFd() {
+    // doConstruct() logs toString() on the failure path, and toString()
+    // reads this fd: opening a device can fail, so the context may be
+    // null. Dereferencing it there turns a clean error into a SIGSEGV.
     return urma_context_ ? urma_context_->async_fd : -1;
 }
 
@@ -441,6 +495,10 @@ int UrmaContext::deconstruct() {
         urma_context_ = nullptr;
     }
 
+    // urma_init()/urma_uninit() are process-global and owned by
+    // UbTransport, which pairs them once per transport. Releasing the
+    // module per context tears it down while sibling contexts still hold
+    // jetties, so the next urma_unbind_jetty() faults.
     return 0;
 }
 
@@ -475,8 +533,8 @@ int UrmaContext::buildLocalBufferDesc(uint64_t addr,
         return ERR_CONTEXT;
     }
     std::string seg_ctx_blob = base64Encode(seg_ctx, seg_ctx_size);
-    VLOG(1) << "Exported delegated segment context, va=0x" << std::hex << addr
-            << std::dec << ", blob_len=" << seg_ctx_size;
+    MC_VLOG(1) << "Exported delegated segment context, va=0x" << std::hex
+               << addr << std::dec << ", blob_len=" << seg_ctx_size;
     urma_put_seg_ctx(seg_ctx);
     auto index = local_tseg_list().size() - 1;
     buffer_desc.tseg.push_back(str);
@@ -642,20 +700,21 @@ void* UrmaContext::retrieveRemoteSeg(const std::string& remoteSegmentStr) {
     }
     memcpy(handle, output_buffer.data(), output_buffer.size());
 
-    auto t_import_start = std::chrono::steady_clock::now();
+    auto t_import_start = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_import(PerfKey::UB_SEGMENT_IMPORT,
                                 SpDiag::PerfLevel::DEBUG);
     pt_import.Start();
     auto import_tseg =
         urma_import_seg(urma_context_, handle, &urma_token, 0, import_flag_);
     auto import_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                         std::chrono::steady_clock::now() - t_import_start)
+                         UrmaDiagnosticNow() - t_import_start)
                          .count();
     pt_import.End(import_tseg ? 0 : -1);
-    MC_LOG(INFO) << "urma_import_seg_breakdown blob_len["
-                 << output_buffer.size() << "] va[0x" << std::hex
-                 << handle->ubva.va << std::dec << "] import_us[" << import_us
-                 << "] status[" << (import_tseg ? 0 : -1) << "]";
+    MC_LOG_SAMPLED(INFO) << "urma_import_seg_breakdown blob_len["
+                         << output_buffer.size() << "] va[0x" << std::hex
+                         << handle->ubva.va << std::dec << "] import_us["
+                         << import_us << "] status[" << (import_tseg ? 0 : -1)
+                         << "]";
     if (import_tseg == NULL) {
         LOG(ERROR) << "Import segment Failed, blob size "
                    << output_buffer.size() << ", eid " << eid();
@@ -731,10 +790,8 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
         // bare UDMA devices. Match the bonding-device guard used by YLT.
         if (strncmp(devices[i]->name, "bonding", 7) == 0) {
             bondp_set_bonding_mode_in_t mode{
-                .bonding_mode = multipath() ? BONDP_BONDING_MODE_BALANCE
-                                           : BONDP_BONDING_MODE_STANDALONE,
-                .bonding_level = multipath() ? BONDP_BONDING_LEVEL_IODIE
-                                            : BONDP_BONDING_LEVEL_PORT};
+                .bonding_mode = resolveBondingMode(bondingMode(), multipath()),
+                .bonding_level = resolveBondingLevel(bondingLevel())};
             urma_user_ctl_in_t in{.addr = reinterpret_cast<uint64_t>(&mode),
                                   .len = sizeof(mode),
                                   .opcode = BONDP_USER_CTL_SET_BONDING_MODE};
@@ -748,8 +805,8 @@ int UrmaContext::openDevice(const std::string& device_name, int8_t port,
                 urma_free_device_list(devices);
                 return ERR_CONTEXT;
             }
-            LOG(INFO) << "[multipath " << (multipath() ? "ON" : "OFF")
-                      << "] bonding mode set on " << device_name
+            LOG(INFO) << "[bonding] mode set on " << device_name
+                      << " multipath=" << (multipath() ? "ON" : "OFF")
                       << " bonding_mode=" << bondingModeToString(mode.bonding_mode)
                       << " bonding_level="
                       << bondingLevelToString(mode.bonding_level);
@@ -872,10 +929,20 @@ int UrmaContext::poll(int num_entries, Transport::Slice** failed_slices,
                    << device_name_;
         return ERR_CONTEXT;
     }
+    // Stamped lazily on the first traced slice so an untraced poll reads no
+    // extra clock, and once per batch so every traced CQE shares one
+    // cqe_seen checkpoint.
+    uint64_t cqe_seen_ns = 0;
     for (int i = 0; i < nr_poll; ++i) {
         auto slice = (Transport::Slice*)cr[i].user_ctx;
         if (!slice) {
             continue;
+        }
+
+        if (slice->ub_trace) {
+            if (cqe_seen_ns == 0) cqe_seen_ns = Transport::ubTraceNowNs();
+            slice->ub_trace->cqe_seen_ns.store(cqe_seen_ns,
+                                               std::memory_order_relaxed);
         }
 
         // All deref of `slice` (including the jetty_depth aggregation below)
@@ -1001,7 +1068,7 @@ bool UrmaContext::init() {
 
 // start define the UrmaEndpot method
 int UrmaEndpoint::construct(GlobalConfig& config) {
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_construct(PerfKey::UB_ENDPOINT_CONSTRUCT,
                                    SpDiag::PerfLevel::MODULE);
     pt_construct.Start();
@@ -1046,19 +1113,20 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
         attr.jfs_cfg.jfc = jfc;
         // attr.shared.jfc = jfc;
         attr.shared.jfr = context_->jfr();
-        auto t_create_start = std::chrono::steady_clock::now();
+        auto t_create_start = UrmaDiagnosticNow();
         SpDiag::PerfPoint pt_create(PerfKey::UB_ENDPOINT_CREATE_JETTY,
                                     SpDiag::PerfLevel::DEBUG);
         pt_create.Start();
         jetty_list_[i] = urma_create_jetty(context_->urma_context_, &attr);
         auto create_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                             std::chrono::steady_clock::now() - t_create_start)
+                             UrmaDiagnosticNow() - t_create_start)
                              .count();
         pt_create.End(jetty_list_[i] ? 0 : -1);
         if (!jetty_list_[i]) {
             PLOG(ERROR) << "Failed to create jetty";
-            MC_LOG(INFO) << "urma_create_jetty_breakdown index[" << i
-                         << "] create_us[" << create_us << "] status[-1]";
+            MC_LOG_SAMPLED(INFO)
+                << "urma_create_jetty_breakdown index[" << i << "] create_us["
+                << create_us << "] status[-1]";
             pt_construct.End(-1);
             return ERR_ENDPOINT;
         }
@@ -1074,20 +1142,21 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
                   << jetty_list_[i]->jetty_id.id << " ,jetty jfc id = "
                   << jetty_list_[i]->jetty_cfg.jfs_cfg.jfc->jfc_id.id << " : "
                   << jfc->jfc_id.id;
-        MC_LOG(INFO) << "urma_create_jetty_breakdown index[" << i
-                     << "] jetty_id[" << jetty_list_[i]->jetty_id.id
-                     << "] jfc_id["
-                     << jetty_list_[i]->jetty_cfg.jfs_cfg.jfc->jfc_id.id
-                     << "] create_us[" << create_us << "] status[0]";
+        MC_LOG_SAMPLED(INFO)
+            << "urma_create_jetty_breakdown index[" << i << "] jetty_id["
+            << jetty_list_[i]->jetty_id.id << "] jfc_id["
+            << jetty_list_[i]->jetty_cfg.jfs_cfg.jfc->jfc_id.id
+            << "] create_us[" << create_us << "] status[0]";
     }
 
     status_.store(UNCONNECTED, std::memory_order_relaxed);
     auto construct_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t0)
+                            UrmaDiagnosticNow() - t0)
                             .count();
-    MC_LOG(INFO) << "urma_endpoint_construct_breakdown local_nic["
-                 << context_->nicPath() << "] jetty_count[" << num_jetty_list
-                 << "] construct_us[" << construct_us << "] status[0]";
+    MC_LOG_SAMPLED(INFO) << "urma_endpoint_construct_breakdown local_nic["
+                         << context_->nicPath() << "] jetty_count["
+                         << num_jetty_list << "] construct_us[" << construct_us
+                         << "] status[0]";
     pt_construct.End(0);
     return 0;
 }
@@ -1146,7 +1215,7 @@ const std::string UrmaEndpoint::toString() const {
 }
 
 int UrmaEndpoint::setupConnectionsByActive() {
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_active(PerfKey::UB_ENDPOINT_ACTIVE_SETUP,
                                 SpDiag::PerfLevel::MODULE);
     pt_active.Start();
@@ -1168,14 +1237,15 @@ int UrmaEndpoint::setupConnectionsByActive() {
                                           JettyRjettyBlobs());
                     auto total_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t0)
+                            UrmaDiagnosticNow() - t0)
                             .count();
-                    MC_LOG(INFO) << "urma_active_setup_breakdown local_nic["
-                                 << context_->nicPath() << "] peer_nic["
-                                 << peer_nic_path_ << "] local_peer[1]"
-                                 << " handshake_us[0] do_setup_us[" << total_us
-                                 << "] total_us[" << total_us << "] status["
-                                 << rc << "]";
+                    MC_LOG_SAMPLED(INFO)
+                        << "urma_active_setup_breakdown local_nic["
+                        << context_->nicPath() << "] peer_nic["
+                        << peer_nic_path_ << "] local_peer[1]"
+                        << " handshake_us[0] do_setup_us[" << total_us
+                        << "] total_us[" << total_us << "] status[" << rc
+                        << "]";
                     pt_active.End(rc == 0 ? 0 : -1);
                     return rc;
                 }
@@ -1202,26 +1272,26 @@ int UrmaEndpoint::setupConnectionsByActive() {
         return ERR_INVALID_ARGUMENT;
     }
 
-    auto t_handshake_start = std::chrono::steady_clock::now();
+    auto t_handshake_start = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_handshake(PerfKey::UB_ENDPOINT_ACTIVE_HANDSHAKE,
                                    SpDiag::PerfLevel::DEBUG);
     pt_handshake.Start();
     int rc = context_->engine().sendHandshake(peer_server_name, local_desc,
                                               peer_desc);
-    auto handshake_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t_handshake_start)
-            .count();
+    auto handshake_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            UrmaDiagnosticNow() - t_handshake_start)
+                            .count();
     pt_handshake.End(rc == 0 ? 0 : -1);
     if (rc) {
         auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t0)
+                            UrmaDiagnosticNow() - t0)
                             .count();
-        MC_LOG(INFO) << "urma_active_setup_breakdown local_nic["
-                     << context_->nicPath() << "] peer_nic[" << peer_nic_path_
-                     << "] local_peer[0] handshake_us[" << handshake_us
-                     << "] do_setup_us[0] total_us[" << total_us << "] status["
-                     << rc << "]";
+        MC_LOG_SAMPLED(INFO)
+            << "urma_active_setup_breakdown local_nic[" << context_->nicPath()
+            << "] peer_nic[" << peer_nic_path_
+            << "] local_peer[0] handshake_us[" << handshake_us
+            << "] do_setup_us[0] total_us[" << total_us << "] status[" << rc
+            << "]";
         pt_active.End(-1);
         return rc;
     }
@@ -1248,23 +1318,24 @@ int UrmaEndpoint::setupConnectionsByActive() {
     if (segment_desc) {
         for (auto& nic : segment_desc->devices) {
             if (nic.name == peer_nic_name) {
-                auto t_setup_start = std::chrono::steady_clock::now();
+                auto t_setup_start = UrmaDiagnosticNow();
                 rc = doSetupConnection(nic.eid, peer_desc.jetty_num,
                                        peer_desc.rjetty_blobs);
                 auto do_setup_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t_setup_start)
+                        UrmaDiagnosticNow() - t_setup_start)
                         .count();
                 auto total_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t0)
+                        UrmaDiagnosticNow() - t0)
                         .count();
-                MC_LOG(INFO) << "urma_active_setup_breakdown local_nic["
-                             << context_->nicPath() << "] peer_nic["
-                             << peer_nic_path_ << "] local_peer[0]"
-                             << " handshake_us[" << handshake_us
-                             << "] do_setup_us[" << do_setup_us << "] total_us["
-                             << total_us << "] status[" << rc << "]";
+                MC_LOG_SAMPLED(INFO)
+                    << "urma_active_setup_breakdown local_nic["
+                    << context_->nicPath() << "] peer_nic[" << peer_nic_path_
+                    << "] local_peer[0]"
+                    << " handshake_us[" << handshake_us << "] do_setup_us["
+                    << do_setup_us << "] total_us[" << total_us << "] status["
+                    << rc << "]";
                 pt_active.End(rc == 0 ? 0 : -1);
                 return rc;
             }
@@ -1308,7 +1379,7 @@ void UrmaEndpoint::disconnectUnlocked() {
 
 int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
                                             HandShakeDesc& local_desc) {
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_passive(PerfKey::UB_ENDPOINT_PASSIVE_SETUP,
                                  SpDiag::PerfLevel::MODULE);
     pt_passive.Start();
@@ -1355,9 +1426,9 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
                     &local_desc.reply_msg);
                 auto total_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t0)
+                        UrmaDiagnosticNow() - t0)
                         .count();
-                MC_LOG(INFO)
+                MC_LOG_SAMPLED(INFO)
                     << "urma_passive_setup_breakdown local_nic["
                     << context_->nicPath() << "] peer_nic[" << peer_nic_path_
                     << "] total_us[" << total_us << "] status[" << rc << "]";
@@ -1411,15 +1482,14 @@ int UrmaEndpoint::submitPostSend(
         if (queue_log) {
             const char* status =
                 jetty_before >= max_wr_depth_ ? "jetty_full" : "jfc_full";
-            MC_LOG(INFO)
+            MC_LOG_SAMPLED(INFO)
                 << "urma_queue_depth direction="
                 << (slice_list.front()->opcode ==
                             Transport::TransferRequest::READ
                         ? "read"
                         : "write")
                 << " local_nic=" << context_->nicPath()
-                << " remote_nic=" << peer_nic_path_
-                << " incoming=" << incoming
+                << " remote_nic=" << peer_nic_path_ << " incoming=" << incoming
                 << " posted=0 software_remaining=" << incoming
                 << " software_pending=" << context_->pendingSliceCount()
                 << " jetty_index=" << jetty_index
@@ -1437,6 +1507,12 @@ int UrmaEndpoint::submitPostSend(
     // chip 亲和(用 bondp_jfs_wr_t 带 src/dst_chip_id)由 NUMA 亲和开关控制；
     // bonding 模式本身(设备级)由 multipath 在 openDevice 设置。
     const bool numa_affinity = context_->numa_affinity();
+    const bool slice_chip_log =
+        numa_affinity && UrmaSliceChipDiagnosticsEnabledByEnv() && queue_log;
+    std::unique_ptr<std::ostringstream> slice_chip_bindings;
+    if (slice_chip_log) {
+        slice_chip_bindings = std::make_unique<std::ostringstream>();
+    }
     urma_sge_t l_sge_list[wr_count];
     urma_sge_t r_sge_list[wr_count];
 
@@ -1471,6 +1547,21 @@ int UrmaEndpoint::submitPostSend(
     __sync_fetch_and_add(&wr_depth_list_[jetty_index], wr_count);
     __sync_fetch_and_add(jfc_outstanding_, wr_count);
     urma_jfs_wr_t* bad_wr = nullptr;
+    std::vector<std::shared_ptr<Transport::UbSliceTrace>> post_traces;
+    for (int i = 0; i < wr_count; ++i) {
+        if (slice_list[i]->ub_trace)
+            post_traces.push_back(slice_list[i]->ub_trace);
+    }
+    const auto stamp_post = [&] {
+        if (post_traces.empty()) return;
+        const auto now = Transport::ubTraceNowNs();
+        for (const auto& trace : post_traces) {
+            trace->post_ns.store(now, std::memory_order_relaxed);
+            trace->post_returned_ns.store(0, std::memory_order_relaxed);
+            trace->cqe_seen_ns.store(0, std::memory_order_relaxed);
+            trace->attempts.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     int rc;
     int failed_post_count = 0;
 
@@ -1481,29 +1572,49 @@ int UrmaEndpoint::submitPostSend(
             numa_log_counter.fetch_add(1, std::memory_order_relaxed) %
                     kNumaAffinitySampleInterval ==
                 0) {
-            VLOG(2) << "[numa_affinity] wr_sample nic=" << peer_nic_path_
-                    << " trace_id=" << slice_list[0]->trace_id
-                    << " target_id=" << slice_list[0]->target_id
-                    << " opcode="
-                    << (slice_list[0]->opcode ==
-                                Transport::TransferRequest::READ
-                            ? "READ"
-                            : "WRITE")
-                    << " wr_count=" << wr_count
-                    << " src_chip=" << (int)slice_list[0]->ub.src_chip_id
-                    << " dst_chip=" << (int)slice_list[0]->ub.dst_chip_id;
+            const auto sample_chip_ids = selectBondingChipIds(
+                context_->electrical_network(),
+                slice_list[0]->ub.src_chip_id,
+                slice_list[0]->ub.dst_chip_id);
+            MC_VLOG(2)
+                << "[numa_affinity] wr_sample nic=" << peer_nic_path_
+                << " trace_id=" << slice_list[0]->trace_id
+                << " target_id=" << slice_list[0]->target_id << " opcode="
+                << (slice_list[0]->opcode == Transport::TransferRequest::READ
+                        ? "READ"
+                        : "WRITE")
+                << " wr_count=" << wr_count << " network="
+                << (context_->electrical_network() ? "electrical" : "optical")
+                << " src_chip=" << (int)sample_chip_ids.src
+                << " dst_chip=" << (int)sample_chip_ids.dst;
         }
         bondp_jfs_wr_t wr_list[wr_count];
         memset(wr_list, 0, sizeof(bondp_jfs_wr_t) * wr_count);
         for (int i = 0; i < wr_count; ++i) {
             fill_common(wr_list[i].base, slice_list[i], l_sge_list[i], r_sge_list[i]);
             wr_list[i].base.next = (i + 1 == wr_count) ? nullptr : &wr_list[i + 1].base;
-            // src/dst 均使用远端 segment 所在 chip，避免跨 chip 传输。
-            const uint8_t remote_chip_id = slice_list[i]->ub.dst_chip_id;
-            wr_list[i].src_chip_id = remote_chip_id;
-            wr_list[i].dst_chip_id = remote_chip_id;
+            wr_list[i].base.flag.bs.has_drv_ext = 1;
+            const auto chip_ids = selectBondingChipIds(
+                context_->electrical_network(),
+                slice_list[i]->ub.src_chip_id,
+                slice_list[i]->ub.dst_chip_id);
+            wr_list[i].src_chip_id = chip_ids.src;
+            wr_list[i].dst_chip_id = chip_ids.dst;
+            if (slice_chip_log) {
+                if (i) *slice_chip_bindings << ", ";
+                *slice_chip_bindings
+                    << "{slice=" << i << ", bytes=" << slice_list[i]->length
+                    << ", src_chip=" << static_cast<int>(chip_ids.src)
+                    << ", dst_chip=" << static_cast<int>(chip_ids.dst) << "}";
+            }
         }
+        stamp_post();
         rc = urma_post_jetty_send_wr(jetty_list_[jetty_index], &wr_list[0].base, &bad_wr);
+        if (!post_traces.empty()) {
+            const auto now = Transport::ubTraceNowNs();
+            for (const auto& trace : post_traces)
+                trace->post_returned_ns.store(now, std::memory_order_release);
+        }
         if (rc) {
             PLOG(ERROR) << "Failed to urma_post_jetty_send_wr";
             while (bad_wr) {
@@ -1522,8 +1633,8 @@ int UrmaEndpoint::submitPostSend(
         if (VLOG_IS_ON(2) &&
             disabled_logged.compare_exchange_strong(
                 expected, true, std::memory_order_relaxed)) {
-            VLOG(2) << "[numa_affinity] disabled, plain urma_jfs_wr_t "
-                       "will be used";
+            MC_VLOG(2) << "[numa_affinity] disabled, plain urma_jfs_wr_t "
+                          "will be used";
         }
         urma_jfs_wr_t wr_list[wr_count];
         memset(wr_list, 0, sizeof(urma_jfs_wr_t) * wr_count);
@@ -1531,7 +1642,13 @@ int UrmaEndpoint::submitPostSend(
             fill_common(wr_list[i], slice_list[i], l_sge_list[i], r_sge_list[i]);
             wr_list[i].next = (i + 1 == wr_count) ? nullptr : &wr_list[i + 1];
         }
+        stamp_post();
         rc = urma_post_jetty_send_wr(jetty_list_[jetty_index], &wr_list[0], &bad_wr);
+        if (!post_traces.empty()) {
+            const auto now = Transport::ubTraceNowNs();
+            for (const auto& trace : post_traces)
+                trace->post_returned_ns.store(now, std::memory_order_release);
+        }
         if (rc) {
             PLOG(ERROR) << "Failed to urma_post_jetty_send_wr";
             while (bad_wr) {
@@ -1543,6 +1660,19 @@ int UrmaEndpoint::submitPostSend(
                 bad_wr = bad_wr->next;
             }
         }
+    }
+    if (slice_chip_log) {
+        MC_LOG_SAMPLED(INFO)
+            << "urma_slice_chip_bindings trace_id="
+            << slice_list.front()->trace_id << " direction="
+            << (slice_list.front()->opcode == Transport::TransferRequest::READ
+                    ? "read"
+                    : "write")
+            << " local_nic=" << context_->nicPath()
+            << " remote_nic=" << peer_nic_path_
+            << " jetty_index=" << jetty_index << " slices=" << wr_count
+            << " bindings=[" << slice_chip_bindings->str()
+            << "] status=" << (rc ? "post_fail" : "posted");
     }
     if (auto* metrics = CurrentUbWorkerMetrics()) {
         metrics->posted_slices += wr_count - failed_post_count;
@@ -1556,7 +1686,7 @@ int UrmaEndpoint::submitPostSend(
             retry_count_max =
                 std::max(retry_count_max, slice_list[i]->ub.retry_cnt);
         }
-        MC_LOG(INFO)
+        MC_LOG_SAMPLED(INFO)
             << "urma_queue_depth direction="
             << (slice_list.front()->opcode == Transport::TransferRequest::READ
                     ? "read"
@@ -1596,7 +1726,7 @@ std::vector<std::string> UrmaEndpoint::JettyRjettyBlobs() const {
     for (auto* jetty : jetty_list_) {
         urma_rjetty_t* rjetty = nullptr;
         uint32_t length = 0;
-        auto t_export_start = std::chrono::steady_clock::now();
+        auto t_export_start = UrmaDiagnosticNow();
         SpDiag::PerfPoint pt_export(PerfKey::UB_ENDPOINT_GET_RJETTY,
                                     SpDiag::PerfLevel::DEBUG);
         pt_export.Start();
@@ -1605,13 +1735,14 @@ std::vector<std::string> UrmaEndpoint::JettyRjettyBlobs() const {
             urma_get_rjetty(jetty, &rjetty, &length) == URMA_SUCCESS &&
             rjetty != nullptr && length > 0;
         auto export_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                             std::chrono::steady_clock::now() - t_export_start)
+                             UrmaDiagnosticNow() - t_export_start)
                              .count();
         pt_export.End(ok ? 0 : -1);
-        MC_LOG(INFO) << "urma_get_rjetty_breakdown jetty_id["
-                     << (jetty ? (int)jetty->jetty_id.id : -1)
-                     << "] blob_len[" << (ok ? length : 0) << "] export_us["
-                     << export_us << "] status[" << (ok ? 0 : -1) << "]";
+        MC_LOG_SAMPLED(INFO)
+            << "urma_get_rjetty_breakdown jetty_id["
+            << (jetty ? (int)jetty->jetty_id.id : -1) << "] blob_len["
+            << (ok ? length : 0) << "] export_us[" << export_us << "] status["
+            << (ok ? 0 : -1) << "]";
         if (!ok) {
             LOG(ERROR) << "urma_get_rjetty failed; cannot export the local "
                           "jetty context for the peer";
@@ -1628,7 +1759,7 @@ int UrmaEndpoint::doSetupConnection(const std::string& peer_eid,
                                     std::vector<uint32_t> peer_jetty_num_list,
                                     std::vector<std::string> peer_rjetty_blobs,
                                     std::string* reply_msg) {
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_setup_all(PerfKey::UB_ENDPOINT_DO_SETUP_ALL,
                                    SpDiag::PerfLevel::DEBUG);
     pt_setup_all.Start();
@@ -1656,12 +1787,13 @@ int UrmaEndpoint::doSetupConnection(const std::string& peer_eid,
 
     status_.store(CONNECTED, std::memory_order_relaxed);
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - t0)
+                        UrmaDiagnosticNow() - t0)
                         .count();
-    MC_LOG(INFO) << "urma_do_setup_all_breakdown local_nic["
-                 << context_->nicPath() << "] peer_nic[" << peer_nic_path_
-                 << "] jetty_count[" << jetty_list_.size() << "] total_us["
-                 << total_us << "] status[0]";
+    MC_LOG_SAMPLED(INFO) << "urma_do_setup_all_breakdown local_nic["
+                         << context_->nicPath() << "] peer_nic["
+                         << peer_nic_path_ << "] jetty_count["
+                         << jetty_list_.size() << "] total_us[" << total_us
+                         << "] status[0]";
     pt_setup_all.End(0);
     return 0;
 }
@@ -1715,32 +1847,32 @@ int UrmaEndpoint::doSetupConnection(int jetty_index,
         return ERR_REJECT_HANDSHAKE;
     }
     LOG(INFO) << "Peer jetty id = " << peer_jetty_num;
-    auto t_import_start = std::chrono::steady_clock::now();
+    auto t_import_start = UrmaDiagnosticNow();
     SpDiag::PerfPoint pt_import(PerfKey::UB_ENDPOINT_IMPORT_JETTY,
                                 SpDiag::PerfLevel::DEBUG);
     pt_import.Start();
     urma_target_jetty_t* imported_jetty =
         urma_import_jetty(context_->urma_context_, rjetty, &urma_token);
     auto import_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                         std::chrono::steady_clock::now() - t_import_start)
+                         UrmaDiagnosticNow() - t_import_start)
                          .count();
     pt_import.End(imported_jetty ? 0 : -1);
-    MC_LOG(INFO) << "urma_import_jetty_breakdown index[" << jetty_index
-                 << "] peer_jetty_id[" << peer_jetty_num << "] import_us["
-                 << import_us << "] status[" << (imported_jetty ? 0 : -1)
-                 << "]";
+    MC_LOG_SAMPLED(INFO) << "urma_import_jetty_breakdown index[" << jetty_index
+                         << "] peer_jetty_id[" << peer_jetty_num
+                         << "] import_us[" << import_us << "] status["
+                         << (imported_jetty ? 0 : -1) << "]";
     if (!imported_jetty) {
         if (reply_msg) *reply_msg = "Failed to import jetty";
         return ERR_ENDPOINT;
     }
     if (context_->transMode() == URMA_TM_RC) {
-        auto t_bind_start = std::chrono::steady_clock::now();
+        auto t_bind_start = UrmaDiagnosticNow();
         SpDiag::PerfPoint pt_bind(PerfKey::UB_ENDPOINT_BIND_JETTY,
                                   SpDiag::PerfLevel::DEBUG);
         pt_bind.Start();
         urma_status_t ret = urma_bind_jetty(jetty, imported_jetty);
         auto bind_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::steady_clock::now() - t_bind_start)
+                           UrmaDiagnosticNow() - t_bind_start)
                            .count();
         pt_bind.End(ret == URMA_SUCCESS || ret == URMA_EEXIST ? 0 : -1);
         if (ret != URMA_SUCCESS && ret != URMA_EEXIST) {
@@ -1755,9 +1887,10 @@ int UrmaEndpoint::doSetupConnection(int jetty_index,
                   << bind_us;
     }
     imported_jetty_map_[jetty] = imported_jetty;
-    MC_LOG(INFO) << "urma_bind_jetty_breakdown index[" << jetty_index
-                 << "] local_jetty_id[" << jetty->jetty_id.id
-                 << "] peer_jetty_id[" << peer_jetty_num << "] status[0]";
+    MC_LOG_SAMPLED(INFO) << "urma_bind_jetty_breakdown index[" << jetty_index
+                         << "] local_jetty_id[" << jetty->jetty_id.id
+                         << "] peer_jetty_id[" << peer_jetty_num
+                         << "] status[0]";
 
     return 0;
 }
