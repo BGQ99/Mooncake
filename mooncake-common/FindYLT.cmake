@@ -35,6 +35,18 @@ if(EXISTS "${_ylt_source_dir}/CMakeLists.txt")
                       INTERFACE_INCLUDE_DIRECTORIES)
   set_property(TARGET yalantinglibs
                PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_ylt_include_dirs}")
+  if(YLT_ENABLE_URMA AND MOONCAKE_ENABLE_SPDIAG)
+    include(${CMAKE_CURRENT_LIST_DIR}/FindSpDiag.cmake)
+    target_compile_definitions(
+      yalantinglibs INTERFACE
+      "$<BUILD_INTERFACE:YLT_RPC_PERF_PROVIDER=\"ylt_spdiag_provider.h\">")
+    target_include_directories(
+      yalantinglibs INTERFACE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>"
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/../mooncake-integration/store>")
+    target_link_libraries(yalantinglibs INTERFACE
+                          "$<BUILD_INTERFACE:SpDiag::spdiag_lib>")
+  endif()
 elseif(YLT_ENABLE_URMA)
   message(
     FATAL_ERROR

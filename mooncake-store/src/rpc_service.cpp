@@ -397,8 +397,16 @@ WrappedMasterService::GetReplicaList(const std::string& key,
                     ? std::string_view(tenant_id)
                     : TenantId::kDefaultValue,
                 [&](const TenantId& resolved_tenant_id) {
+#ifdef YLT_RPC_PERF_ENABLED
+                    ylt::rpc_perf::Point perf(
+                        ylt::rpc_perf::Key::YLT_RPC_SERVER_HANDLER,
+                        ylt::rpc_perf::Level::MODULE, ylt::rpc_perf::in_urma_handler);
+#endif
                     auto result =
                         master_service_.GetReplicaList(key, resolved_tenant_id);
+#ifdef YLT_RPC_PERF_ENABLED
+                    perf.end(result.has_value());
+#endif
                     // Tell the reader which scope the
                     // object actually lives in, so its
                     // disk-replica verify requests can

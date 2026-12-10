@@ -650,14 +650,46 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     }
 
     auto start_time = std::chrono::steady_clock::now();
+#ifdef YLT_RPC_PERF_ENABLED
+    constexpr bool get_replica_list = std::is_same_v<
+        std::integral_constant<decltype(ServiceMethod), ServiceMethod>,
+        std::integral_constant<decltype(&WrappedMasterService::GetReplicaList),
+                               &WrappedMasterService::GetReplicaList>>;
+    ylt::rpc_perf::Point full(ylt::rpc_perf::Key::YLT_RPC_CLIENT_FULL,
+                              ylt::rpc_perf::Level::SUB_SYSTEM,
+                              get_replica_list);
+    auto rpc_result = async_simple::coro::syncAwait(
+#else
     return async_simple::coro::syncAwait(
+#endif
         [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
-            auto ret = co_await client_pool->send_request(
-                [&](coro_io::client_reuse_hint,
-                    coro_rpc::coro_rpc_client& client) {
+            auto call = [&](coro_io::client_reuse_hint,
+                            coro_rpc::coro_rpc_client& client) {
+#ifdef YLT_RPC_PERF_ENABLED
+                if constexpr (get_replica_list) {
+                    coro_rpc::request_config_t config;
+                    config.collect_rpc_perf = true;
+                    return client.send_request<ServiceMethod>(
+                        std::move(config), std::forward<Args>(args)...);
+                } else
+#endif
+                {
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
-                });
+                }
+            };
+#ifdef YLT_RPC_PERF_ENABLED
+            auto send = [&] {
+                if constexpr (get_replica_list) {
+                    return client_pool->send_request_with_perf(std::move(call));
+                } else {
+                    return client_pool->send_request(std::move(call));
+                }
+            };
+            auto ret = co_await send();
+#else
+            auto ret = co_await client_pool->send_request(std::move(call));
+#endif
             if (!ret.has_value()) {
                 LOG(ERROR) << "Client not available";
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -681,6 +713,10 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             }
             co_return result->result();
         }());
+#ifdef YLT_RPC_PERF_ENABLED
+    full.end(rpc_result.has_value());
+    return rpc_result;
+#endif
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
