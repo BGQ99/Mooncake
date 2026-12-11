@@ -2740,7 +2740,18 @@ void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
         server.register_handler<Methods...>(&service);
         return;
     }
+#ifdef YLT_RPC_PERF_ENABLED
+    using QueryMethod =
+        std::integral_constant<decltype(&WrappedMasterService::GetReplicaList),
+                               &WrappedMasterService::GetReplicaList>;
+    (worker_pool->Register<
+         Methods, WrappedMasterService,
+         std::is_same_v<std::integral_constant<decltype(Methods), Methods>,
+                        QueryMethod>>(server, service),
+     ...);
+#else
     (worker_pool->Register<Methods>(server, service), ...);
+#endif
 }
 
 }  // namespace

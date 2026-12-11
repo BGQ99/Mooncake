@@ -28,12 +28,13 @@ using HandlerParams = std::conditional_t<
 // A coroutine handler that runs Method on the pool's worker threads. Its
 // parameters are the decayed parameters of Method, which is what coro_rpc
 // deserializes the request into, so the coroutine frame owns them.
-template <auto Method, typename Service,
+template <auto Method, typename Service, bool MeasureQueryWait,
           typename Params = HandlerParams<Method>>
 class PooledHandler;
 
-template <auto Method, typename Service, typename... Params>
-class PooledHandler<Method, Service, std::tuple<Params...>> {
+template <auto Method, typename Service, bool MeasureQueryWait,
+          typename... Params>
+class PooledHandler<Method, Service, MeasureQueryWait, std::tuple<Params...>> {
     using Result = ::util::function_return_type_t<decltype(Method)>;
 
    public:
@@ -41,8 +42,25 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
         : service_(service), executor_(executor) {}
 
     async_simple::coro::Lazy<Result> Handle(Params... params) {
+#ifdef YLT_RPC_PERF_ENABLED
+        ylt::rpc_perf::Point worker_queue;
+        if constexpr (MeasureQueryWait) {
+            using RpcContext = coro_rpc::coro_connection::connection_lazy_ctx<
+                coro_rpc::protocol::coro_rpc_protocol>;
+            auto* context =
+                co_await async_simple::coro::CurrentLazyLocals<RpcContext>{};
+            if (context && context->info_->enable_perf_query_reply_io_wait()) {
+                worker_queue.start(
+                    ylt::rpc_perf::Key::YLT_RPC_SERVER_QUERY_WORKER_QUEUE_WAIT,
+                    ylt::rpc_perf::Level::DEBUG, true);
+            }
+        }
+#endif
         auto result = co_await coro_io::post(
             [&]() -> Result {
+#ifdef YLT_RPC_PERF_ENABLED
+                if constexpr (MeasureQueryWait) worker_queue.end(true);
+#endif
                 return (service_.*Method)(std::move(params)...);
             },
             executor_);
@@ -77,9 +95,11 @@ class RpcWorkerPool {
 
     // Registers Method under the route key coro_rpc derives from its name,
     // so clients call it exactly as before.
-    template <auto Method, typename Service>
+    template <auto Method, typename Service, bool MeasureQueryWait = false>
     void Register(coro_rpc::coro_rpc_server& server, Service& service) {
-        using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
+        using Handler =
+            rpc_worker_pool_detail::PooledHandler<Method, Service,
+                                                 MeasureQueryWait>;
         auto handler =
             std::make_shared<Handler>(service, threads_.get_executor());
         server.register_handler<&Handler::Handle>(handler.get(),
