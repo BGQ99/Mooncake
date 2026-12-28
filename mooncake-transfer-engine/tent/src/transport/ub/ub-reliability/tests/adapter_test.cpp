@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "adapter.h"
-#include "../tests/fake_urma.h"
+#include "fake_urma.h"
 
 #include <gtest/gtest.h>
 #include <array>
 #include <condition_variable>
+#include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -35,7 +37,8 @@ DeviceInfo logicalNic() {
 
 std::shared_ptr<UrmaAdapter> reliableAdapter(
     ub_reliability::Options options = {},
-    const std::vector<uint16_t>& scopes = {}, bool probe = true) {
+    const std::vector<uint16_t>& scopes = {}, bool probe = true,
+    std::vector<InstallPlan::PeerGraph> graphs = {}) {
     options.native_probe = probe;
     std::vector<ub_reliability::Rail> rails(scopes.empty() ? 2 : scopes.size());
     uint32_t id = 0;
@@ -56,7 +59,8 @@ std::shared_ptr<UrmaAdapter> reliableAdapter(
         r.jfr.trans_mode = r.jetty.jfs_cfg.trans_mode = URMA_TM_RM;
     }
     return ub_reliability::makeTentAdapter(logicalNic(), std::move(rails),
-                                           std::move(options));
+                                           std::move(options), {},
+                                           std::move(graphs));
 }
 
 struct PeerSide {
@@ -70,9 +74,10 @@ struct PeerSide {
     bool bound{};
 
     void open(const std::vector<uint16_t>& scopes, bool require_scope = true,
-              bool probe = true, ub_reliability::Options options = {}) {
+              bool probe = true, ub_reliability::Options options = {},
+              std::vector<InstallPlan::PeerGraph> graphs = {}) {
         options.require_same_eid_scope = require_scope;
-        adapter = reliableAdapter(options, scopes, probe);
+        adapter = reliableAdapter(options, scopes, probe, std::move(graphs));
         BondingOptions opts;
         opts.transport_mode = TransportMode::kRm;
         ASSERT_TRUE(adapter->initialize().ok());
@@ -107,6 +112,290 @@ struct PeerSide {
         EXPECT_TRUE(adapter->shutdown().ok());
     }
 };
+
+class ConnectedPeers : public ::testing::Test {
+   protected:
+    PeerSide sender, receiver;
+    WorkRequest wr;
+    size_t posted{};
+    std::vector<Completion> out;
+
+    void SetUp() override {
+        ASSERT_EQ(fake::state.live, 0);
+        fake::state = {};
+        ASSERT_NO_FATAL_FAILURE(sender.open({1}, true, false));
+        ASSERT_NO_FATAL_FAILURE(receiver.open({1}, true, false));
+        auto& api = *sender.adapter;
+        sender.bound = api.bindJetty(sender.jetty, receiver.info).ok();
+        ASSERT_TRUE(sender.bound);
+        ASSERT_TRUE(api.importRemoteSegment(sender.ctx,
+                                            receiver.local->descriptor(), {},
+                                            sender.remote)
+                        .ok());
+        wr.local_segment = sender.local;
+        wr.remote_segment = sender.remote;
+        wr.local_address = wr.remote_address = 4096;
+        wr.length = 32;
+        wr.token = 17;
+    }
+};
+
+TEST_F(ConnectedPeers, ContextOwnsItsQueuesAndSegments) {
+    auto& api = *sender.adapter;
+    ASSERT_TRUE(sender.ctx->valid());
+    EXPECT_EQ(sender.ctx->deviceInfo().topology_name,
+              logicalNic().topology_name);
+    EXPECT_EQ(sender.ctx->asyncFd(), -1);
+    EXPECT_EQ(sender.queue->eventFd(), -1);
+    EXPECT_TRUE(sender.local->valid() && sender.remote->valid());
+    EXPECT_EQ(sender.local->address(), 4096u);
+    EXPECT_EQ(sender.local->length(), 128u);
+    EXPECT_EQ(sender.remote->address(), receiver.local->address());
+    EXPECT_EQ(sender.remote->length(), receiver.local->length());
+    EXPECT_EQ(sender.remote->descriptor().hex,
+              receiver.local->descriptor().hex);
+
+    JettyPtr foreign;
+    EXPECT_TRUE(api.createJetty(sender.ctx, receiver.queue, {}, foreign)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(api.poll(receiver.queue, 1, out).IsInvalidArgument());
+    EXPECT_TRUE(api.poll(sender.queue, 0, out).IsInvalidArgument());
+    EXPECT_TRUE(api.unregisterLocalSegment(receiver.local).IsInvalidArgument());
+    EXPECT_TRUE(receiver.adapter->unimportRemoteSegment(sender.remote)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(api.deleteJetty(sender.jetty).IsRdmaError());
+    EXPECT_TRUE(api.deleteJfc(sender.queue).IsRdmaError());
+    EXPECT_TRUE(api.closeContext(sender.ctx).IsRdmaError());
+    EXPECT_TRUE(api.shutdown().IsRdmaError());
+    ASSERT_TRUE(api.unimportRemoteSegment(sender.remote).ok());
+    ASSERT_TRUE(api.unregisterLocalSegment(sender.local).ok());
+    EXPECT_FALSE(wr.local_segment->valid());
+    EXPECT_FALSE(wr.remote_segment->valid());
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsInvalidArgument());
+    EXPECT_TRUE(fake::state.calls.empty());
+}
+
+TEST_F(ConnectedPeers, RestrictsSegmentAccessAndAddressRanges) {
+    auto& api = *sender.adapter;
+    LocalSegmentPtr local;
+    RemoteSegmentPtr remote;
+    const auto& desc = receiver.local->descriptor();
+    for (auto [addr, length] : std::vector<std::pair<uint64_t, size_t>>{
+             {0, 1}, {4096, 0}, {UINT64_MAX - 15, 16}}) {
+        EXPECT_TRUE(
+            api.registerLocalSegment(sender.ctx, addr, length, {}, local)
+                .IsInvalidArgument());
+    }
+    SegmentOptions options;
+    options.access = SEGMENT_ACCESS_LOCAL_ONLY | SEGMENT_ACCESS_READ;
+    EXPECT_TRUE(api.registerLocalSegment(sender.ctx, 8192, 64, options, local)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(api.importRemoteSegment(sender.ctx, desc, options, remote)
+                    .IsInvalidArgument());
+    options.access = SEGMENT_ACCESS_LOCAL_ONLY;
+    EXPECT_TRUE(api.importRemoteSegment(sender.ctx, desc, options, remote)
+                    .IsInvalidArgument());
+    EXPECT_FALSE(remote);
+    ASSERT_TRUE(
+        api.registerLocalSegment(sender.ctx, 8192, 64, options, local).ok());
+    ASSERT_TRUE(api.unregisterLocalSegment(local).ok());
+    options.access = SEGMENT_ACCESS_READ | SEGMENT_ACCESS_ATOMIC;
+    options.cacheable = true;
+    ASSERT_TRUE(
+        api.importRemoteSegment(sender.ctx, desc, options, remote).ok());
+    EXPECT_TRUE(api.unimportRemoteSegment(remote).ok());
+}
+
+TEST_F(ConnectedPeers, FullJettyDoesNotConsumeTokenOrAnotherJettysCompletion) {
+    auto& api = *sender.adapter;
+    JettyPtr small;
+    JettyOptions options;
+    options.depth = 1;
+    ASSERT_TRUE(api.createJetty(sender.ctx, sender.queue, options, small).ok());
+    auto alias = receiver.info;
+    alias.same_target = receiver.jetty;
+    EXPECT_TRUE(api.bindJetty(small, alias).IsInvalidArgument());
+    alias.same_target = sender.jetty;
+    ASSERT_TRUE(api.bindJetty(small, alias).ok());
+    ASSERT_TRUE(api.post(small, {wr}, posted).ok());
+    auto next = wr;
+    ++next.token;
+    EXPECT_TRUE(api.post(small, {next}, posted).IsRdmaError());
+    EXPECT_EQ(posted, 0u);
+    next.defer_on_pressure = true;
+    EXPECT_TRUE(api.post(small, {next}, posted).IsTooManyRequests());
+    EXPECT_EQ(posted, 0u);
+    ASSERT_TRUE(api.post(sender.jetty, {next}, posted).ok());
+    ASSERT_EQ(fake::state.calls.size(), 2u);
+    fake::state.finish(1, 32);
+    fake::state.finish(0, 32);
+    ASSERT_TRUE(api.quiesceJetty(small, 0, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().token, wr.token);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().token, next.token);
+    EXPECT_EQ(out.front().local_jetty_id, sender.jetty->id());
+    EXPECT_TRUE(api.unbindJetty(small).ok());
+    EXPECT_TRUE(api.deleteJetty(small).ok());
+}
+
+TEST_F(ConnectedPeers, RejectsInvalidWorkAndPreservesAcceptedPrefix) {
+    auto& api = *sender.adapter;
+    auto reject = [&](WorkRequest invalid) {
+        EXPECT_TRUE(
+            api.post(sender.jetty, {invalid}, posted).IsInvalidArgument());
+        EXPECT_EQ(posted, 0u);
+    };
+    for (size_t length : {size_t{0}, size_t{UINT32_MAX} + 1}) {
+        auto invalid = wr;
+        invalid.length = length;
+        reject(invalid);
+    }
+    auto invalid = wr;
+    invalid.token = 0;
+    reject(invalid);
+    invalid = wr;
+    invalid.local_segment = receiver.local;
+    reject(invalid);
+    invalid = wr;
+    invalid.remote_segment.reset();
+    reject(invalid);
+    invalid = wr;
+    invalid.operation = static_cast<Operation>(255);
+    reject(invalid);
+    EXPECT_TRUE(fake::state.calls.empty());
+
+    ASSERT_TRUE(api.post(sender.jetty, {wr, wr}, posted).IsInvalidArgument());
+    EXPECT_EQ(posted, 1u);
+    ASSERT_EQ(fake::state.calls.size(), 1u);
+    EXPECT_TRUE(api.unbindJetty(sender.jetty).IsRdmaError());
+    fake::state.finish(0, 32);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().token, wr.token);
+    EXPECT_EQ(out.front().category, CompletionCategory::SUCCESS);
+}
+
+TEST_F(ConnectedPeers, RetriesOnlyUnacceptedWorkOncePerPoll) {
+    auto& api = *sender.adapter;
+    wr.defer_on_pressure = true;
+    fake::state.reject = EAGAIN;
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsTooManyRequests());
+    EXPECT_EQ(posted, 0u);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+
+    wr.defer_on_pressure = false;
+    fake::state.reject = EAGAIN;
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    EXPECT_EQ(posted, 1u);
+    EXPECT_TRUE(api.unregisterLocalSegment(sender.local).IsRdmaError());
+    EXPECT_TRUE(api.unimportRemoteSegment(sender.remote).IsRdmaError());
+    fake::state.reject = EAGAIN;
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(fake::state.calls.size(), 3u);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(fake::state.calls.size(), 4u);
+    fake::state.finish(3, 32);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().category, CompletionCategory::SUCCESS);
+    EXPECT_EQ(out.front().token, wr.token);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(fake::state.calls.size(), 4u);
+}
+
+TEST_F(ConnectedPeers, QuiesceCancelsQueuedWriteWithoutReposting) {
+    auto& api = *sender.adapter;
+    wr.operation = Operation::WRITE;
+    fake::state.reject = EAGAIN;
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    ASSERT_EQ(posted, 1u);
+    ASSERT_TRUE(api.quiesceJetty(sender.jetty, 0, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_TRUE(out.front().not_executed);
+    EXPECT_EQ(out.front().native_status, ECANCELED);
+    EXPECT_EQ(out.front().category, CompletionCategory::ENDPOINT_ERROR);
+    EXPECT_EQ(out.front().token, wr.token);
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsInvalidArgument());
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+}
+
+TEST_F(ConnectedPeers, PreservesNativeStatusAcrossCompletionCategories) {
+    using Category = CompletionCategory;
+    auto& api = *sender.adapter;
+    for (auto [status, category] :
+         std::vector<std::pair<urma_cr_status_t, Category>>{
+             {URMA_CR_LOC_ACCESS_ERR, Category::REMOTE_PATH_ERROR},
+             {URMA_CR_REM_ACCESS_ABORT_ERR, Category::REMOTE_PATH_ERROR},
+             {URMA_CR_LOC_DATA_POISON, Category::MEMORY_ERROR},
+             {URMA_CR_LOC_LEN_ERR, Category::MEMORY_ERROR},
+             {URMA_CR_ACK_TIMEOUT_ERR, Category::TIMEOUT},
+             {URMA_CR_WR_FLUSH_ERR, Category::ENDPOINT_ERROR},
+             {URMA_CR_UNSUPPORTED_OPCODE_ERR, Category::UNKNOWN_ERROR}}) {
+        SCOPED_TRACE(int(status));
+        ++wr.token;
+        ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+        ASSERT_EQ(posted, 1u);
+        fake::state.finish(fake::state.calls.size() - 1, 0, status);
+        ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+        ASSERT_EQ(out.size(), 1u);
+        EXPECT_EQ(out.front().native_status, int(status));
+        EXPECT_EQ(out.front().category, category);
+        EXPECT_EQ(out.front().token, wr.token);
+    }
+}
+
+TEST(PhysicalRouting, InvalidPublicationsFailBeforeProviderImport) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide a, b;
+    ASSERT_NO_FATAL_FAILURE(a.open({1}));
+    ASSERT_NO_FATAL_FAILURE(b.open({1}));
+    auto& api = *a.adapter;
+    const auto& descriptor = b.local->descriptor();
+    auto reject = [&](const SegmentDescriptor& desc) {
+        EXPECT_TRUE(api.importRemoteSegment(a.ctx, desc, {}, a.remote)
+                        .IsInvalidArgument());
+        EXPECT_FALSE(a.remote);
+    };
+    for (auto field : {&SegmentDescriptor::schema_version,
+                       &SegmentDescriptor::urma_api_version,
+                       &SegmentDescriptor::urma_abi_size}) {
+        auto bad = descriptor;
+        ++(bad.*field);
+        reject(bad);
+    }
+    auto bad = descriptor;
+    bad.hex = b.info.context;
+    reject(bad);
+    bad = descriptor;
+    bad.hex += "00";
+    reject(bad);
+    auto peer = b.info;
+    peer.context = descriptor.hex;
+    EXPECT_TRUE(api.bindJetty(a.jetty, peer).IsInvalidArgument());
+    for (size_t n = 0; n < b.info.context.size(); ++n) {
+        peer.context = b.info.context.substr(0, n);
+        ASSERT_TRUE(api.bindJetty(a.jetty, peer).IsInvalidArgument()) << n;
+    }
+    for (size_t n : {0u, 1u}) {
+        peer = b.info;
+        peer.context[n] = 'x';
+        EXPECT_TRUE(api.bindJetty(a.jetty, peer).IsInvalidArgument());
+    }
+    EXPECT_EQ(fake::state.import_attempts, 0u);
+    EXPECT_TRUE(fake::state.segment_attempts.empty());
+    a.bound = api.bindJetty(a.jetty, b.info).ok();
+    ASSERT_TRUE(a.bound);
+    EXPECT_TRUE(api.importRemoteSegment(a.ctx, descriptor, {}, a.remote).ok());
+}
 
 TEST(PhysicalRouting, PairsJettyAndSegmentByEidNotOrdinal) {
     struct Case {
@@ -374,7 +663,19 @@ TEST(PhysicalRouting, RegistryKeepsChargesAcrossPublishedVersions) {
     peer.jetty.jetty_id.eid.raw[15] = 8;
     peer.version = {3, 5};
     urma_target_jetty_t *old{}, *alias{}, *other{}, *next{}, *rejected{};
+    auto incomplete = peer;
+    incomplete.version.topology_epoch = 0;
+    EXPECT_EQ(dev->bindPath(rejected, 0, incomplete), EINVAL);
+    incomplete = peer;
+    incomplete.version.target_epoch = 0;
+    EXPECT_EQ(dev->bindPath(rejected, 0, incomplete), EINVAL);
+    EXPECT_EQ(dev->bindPath(rejected, 2, peer), EINVAL);
+    EXPECT_EQ(rejected, nullptr);
+    EXPECT_EQ(fake::state.import_attempts, 0u);
     ASSERT_EQ(dev->bindPath(old, 0, peer), 0);
+    auto foreign = peer;
+    ++foreign.incarnation;
+    EXPECT_EQ(dev->bindPath(old, 0, foreign), ESTALE);
     urma_seg_cfg_t cfg{};
     cfg.va = 1024;
     cfg.len = 128;
@@ -388,6 +689,16 @@ TEST(PhysicalRouting, RegistryKeepsChargesAcrossPublishedVersions) {
     segment.context.resize(sizeof(segment.segment));
     std::memcpy(segment.context.data(), &segment.segment,
                 sizeof(segment.segment));
+    auto mismatch = segment;
+    ++mismatch.incarnation;
+    EXPECT_FALSE(dev->preparePooledSegment({segment, mismatch}, {0, 1}));
+    mismatch = segment;
+    ++mismatch.segment.ubva.va;
+    EXPECT_FALSE(dev->preparePooledSegment({segment, mismatch}, {0, 1}));
+    mismatch.segment.ubva.va = UINT64_MAX;
+    EXPECT_FALSE(dev->preparePooledSegment({mismatch}, {0}));
+    EXPECT_FALSE(dev->preparePooledSegment({segment}, {}));
+    EXPECT_TRUE(fake::state.segment_attempts.empty());
     auto* remote = dev->preparePooledSegment({segment, segment}, {0, 1});
     ASSERT_NE(remote, nullptr);
     urma_sge_t src{1024, 32, local, nullptr};
@@ -427,6 +738,9 @@ TEST(PhysicalRouting, RegistryKeepsChargesAcrossPublishedVersions) {
     const auto attempts = fake::state.import_attempts;
     EXPECT_EQ(dev->bindPath(rejected, 0, candidate), EEXIST);
     candidate.version = {2, 99};
+    EXPECT_EQ(dev->bindPath(rejected, 0, candidate), ESTALE);
+    // Advancing topology cannot resurrect an older target generation.
+    candidate.version = {4, 4};
     EXPECT_EQ(dev->bindPath(rejected, 0, candidate), ESTALE);
     EXPECT_EQ(fake::state.import_attempts, attempts);
     EXPECT_EQ(rejected, nullptr);
@@ -674,11 +988,16 @@ TEST(PhysicalRouting, PerSecondStatsCountCompletionsAcrossWindows) {
     static std::mutex lock;
     static std::condition_variable ready;
     static std::vector<std::string> rows;
+    static std::string pool;
+    pool.clear();
     rows.clear();
     ASSERT_EQ(fake::state.live, 0);
     fake::state = {};
     ub_reliability::Options options;
     options.background_maintenance = true;
+    options.fault_log = [](const char* line) noexcept {
+        if (std::strncmp(line, "ub_rm_pool_stats ", 17) == 0) pool = line;
+    };
     options.path_stats_log = [](const char* line) noexcept {
         std::lock_guard guard(lock);
         rows.emplace_back(line);
@@ -743,6 +1062,11 @@ TEST(PhysicalRouting, PerSecondStatsCountCompletionsAcrossWindows) {
         fake::state.finish(1, 16);
         ASSERT_TRUE(api.poll(a.queue, 1, out).ok());
     }
+    // The maintenance worker has joined. Its pool snapshot must describe
+    // both the desired and actual capacity of the healthy rail.
+    EXPECT_NE(pool.find("probe_enabled=0 desired=6 serving=6 "),
+              std::string::npos);
+    EXPECT_NE(pool.find("faults_total=0 "), std::string::npos);
     EXPECT_NE(rows.back().find("final=1 "), std::string::npos);
     EXPECT_NE(rows.back().find("read_bytes=16 write_bytes=0 "),
               std::string::npos);
@@ -945,7 +1269,9 @@ TEST_P(ReliableTransport, TransportSplitsReadWriteAndAggregatesShortTail) {
     ASSERT_EQ(fake::state.calls.size(), 6u + 2 * skipped);
     ASSERT_EQ(fake::state.lengths.size(), 6u + skipped);
     EXPECT_EQ(fake::state.calls.front().rail, 1u);
-    if (skipped) EXPECT_EQ(fake::state.calls[1].rail, 2u);
+    if (skipped) {
+        EXPECT_EQ(fake::state.calls[1].rail, 2u);
+    }
     size_t business = 0;
     for (size_t i = 0; i < fake::state.lengths.size(); ++i) {
         const auto& call = fake::state.calls[i + skipped];
@@ -1060,7 +1386,9 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
         fake::state.finish(1, 32);
         ASSERT_TRUE(a->poll(q, 2, early).ok());
         EXPECT_EQ(early.size(), 1u);
-        if (!early.empty()) EXPECT_EQ(early.front().token, second.token);
+        if (!early.empty()) {
+            EXPECT_EQ(early.front().token, second.token);
+        }
         fake::state.finish(0, 32);
         ASSERT_TRUE(a->poll(q, 2, early).ok());
         EXPECT_EQ(early.size(), 1u);
@@ -1112,5 +1440,513 @@ TEST_P(ReliableDrain, NoReplayOnDrainTimeoutAndOnlyAcceptedPrefixCompletes) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Evidence, ReliableDrain, ::testing::Bool());
+TEST_F(ConnectedPeers, RejectsForeignAndMissingHandles) {
+    auto& api = *sender.adapter;
+    JfcPtr q;
+    JettyPtr j;
+    LocalSegmentPtr local;
+    RemoteSegmentPtr remote;
+    ContextPtr ctx;
+    std::string hex;
+    auto invalid = [](const Status& s) {
+        EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    };
+    invalid(api.closeContext(ctx));
+    invalid(api.createJfc(receiver.ctx, {}, q));
+    JfcOptions opts;
+    opts.enable_completion_events = true;
+    invalid(api.createJfc(sender.ctx, opts, q));
+    invalid(api.deleteJfc(q));
+    invalid(api.deleteJfc(receiver.queue));
+    invalid(api.createJetty(receiver.ctx, sender.queue, {}, j));
+    invalid(api.createJetty(sender.ctx, q, {}, j));
+    invalid(api.exportJettyContext(j, hex));
+    invalid(api.bindJetty(j, receiver.info));
+    invalid(api.bindJetty(sender.jetty, receiver.info));
+    invalid(api.unbindJetty(j));
+    invalid(api.deleteJetty(j));
+    invalid(api.quiesceJetty(j, 0, out));
+    invalid(api.poll(q, 1, out));
+    invalid(api.post(j, {wr}, posted));
+    invalid(api.unregisterLocalSegment(local));
+    invalid(api.unimportRemoteSegment(remote));
+    invalid(api.registerLocalSegment(receiver.ctx, 8192, 128, {}, local));
+    invalid(api.importRemoteSegment(receiver.ctx, receiver.local->descriptor(),
+                                    {}, remote));
+}
+TEST_F(ConnectedPeers, RejectsRegistrationAndOffsetFailuresWithoutPosting) {
+    auto& api = *sender.adapter;
+    auto invalid = [](const Status& s) {
+        EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    };
+    LocalSegmentPtr local;
+    JettyPtr j;
+    SegmentOptions seg;
+    seg.cacheable = true;
+    seg.access = SEGMENT_ACCESS_WRITE;
+    fake::state.fail_registration = 1;
+    EXPECT_TRUE(api.registerLocalSegment(sender.ctx, 8192, 128, seg, local)
+                    .IsRdmaError());
+    fake::state.fail_registration = 0;
+    wr.local_segment.reset();
+    invalid(api.post(sender.jetty, {wr}, posted));
+    wr.local_segment = sender.local;
+    wr.remote_address = 4095;
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsRdmaError());
+    wr.remote_address = 4096 + 129;
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsRdmaError());
+    wr.remote_address = 4096 + 120;
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsRdmaError());
+    wr.remote_address = 4096;
+    wr.deadline_ns = 1;
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_TRUE(out[0].not_executed);
+    EXPECT_TRUE(fake::state.calls.empty());
+    ASSERT_TRUE(api.createJetty(sender.ctx, sender.queue, {}, j).ok());
+    auto info = receiver.info;
+    info.transport_mode = TransportMode::kRc;
+    invalid(api.bindJetty(j, info));
+    info = receiver.info;
+    info.same_target = j;
+    invalid(api.bindJetty(j, info));
+    EXPECT_TRUE(api.deleteJetty(j).ok());
+}
+TEST(PhysicalRouting, RejectsIncompleteDevicesAndUnavailableContexts) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    ub_reliability::Options options;
+    EXPECT_FALSE(ub_reliability::makeTentAdapter(logicalNic(), {}, options)
+                     ->initialize()
+                     .ok());
+    for (int i = 0; i < 3; ++i) {
+        auto nic = logicalNic();
+        if (i == 0) nic.active = false;
+        if (i == 1) nic.eid.clear();
+        if (i == 2) nic.topology_name.clear();
+        EXPECT_FALSE(ub_reliability::makeTentAdapter(
+                         nic, {ub_reliability::Rail{}}, options)
+                         ->available());
+    }
+    auto api = reliableAdapter(options, {1});
+    JfcPtr q;
+    JettyPtr j;
+    LocalSegmentPtr l;
+    RemoteSegmentPtr r;
+    ContextPtr c;
+    EXPECT_FALSE(api->closeContext(c).ok());
+    EXPECT_FALSE(api->createJfc(c, {}, q).ok());
+    EXPECT_FALSE(api->createJetty(c, q, {}, j).ok());
+    EXPECT_FALSE(api->registerLocalSegment(c, 1, 1, {}, l).ok());
+    EXPECT_FALSE(api->importRemoteSegment(c, {}, {}, r).ok());
+    std::vector<Completion> out;
+    EXPECT_FALSE(api->poll(q, 1, out).ok());
+    BondingOptions opts;
+    opts.transport_mode = TransportMode::kRc;
+    EXPECT_FALSE(api->openContext(logicalNic(), opts, c).ok());
+    opts.transport_mode = TransportMode::kRm;
+    EXPECT_FALSE(api->openContext({}, opts, c).ok());
+    fake::state.fail_create = 1;
+    EXPECT_FALSE(api->openContext(logicalNic(), opts, c).ok());
+    fake::state.fail_create = 0;
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+// The initial publication uses native byte order and two hex digits per byte.
+template <typename T>
+void overwriteHex(std::string& wire, size_t offset, const T& value) {
+    constexpr char digits[] = "0123456789abcdef";
+    auto bytes = reinterpret_cast<const unsigned char*>(&value);
+    ASSERT_GE(wire.size(), 2 * (offset + sizeof(T)));
+    for (size_t i = 0; i < sizeof(T); ++i) {
+        wire[2 * (offset + i)] = digits[bytes[i] >> 4];
+        wire[2 * (offset + i) + 1] = digits[bytes[i] & 15];
+    }
+}
+
+TEST(PhysicalRouting, RejectsCorruptedNativeDescriptorsBeforeImport) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide local, remote;
+    ASSERT_NO_FATAL_FAILURE(local.open({1}));
+    ASSERT_NO_FATAL_FAILURE(remote.open({1}));
+    auto& api = *local.adapter;
+    // Tag, API, incarnation, descriptor count, first descriptor length.
+    constexpr size_t apiPos = sizeof(uint32_t),
+                     incarnation = apiPos + sizeof(uint64_t),
+                     count = incarnation + sizeof(uint64_t),
+                     size = count + sizeof(uint32_t),
+                     payload = size + sizeof(uint32_t);
+    auto rejectJetty = [&](size_t offset, auto value) {
+        auto peer = remote.info;
+        overwriteHex(peer.context, offset, value);
+        EXPECT_TRUE(api.bindJetty(local.jetty, peer).IsInvalidArgument())
+            << offset;
+    };
+    rejectJetty(apiPos, uint64_t{URMA_API_VERSION} + 1);
+    rejectJetty(incarnation, uint64_t{0});
+    rejectJetty(count, uint32_t{0});
+    rejectJetty(count, UINT32_MAX);
+    rejectJetty(size, uint32_t{1});
+    rejectJetty(size, UINT32_MAX);
+    rejectJetty(payload + offsetof(urma_rjetty_t, jetty_id.id), uint32_t{0});
+    rejectJetty(payload + offsetof(urma_rjetty_t, type), URMA_JFR);
+    rejectJetty(payload + offsetof(urma_rjetty_t, trans_mode), URMA_TM_RC);
+    auto area = payload + sizeof(urma_rjetty_t);
+    rejectJetty(area, uint32_t{1});
+    rejectJetty(area + sizeof(uint32_t) + offsetof(urma_seg_t, ubva.eid),
+                uint8_t{0});
+    auto rejectSegment = [&](size_t offset, auto value) {
+        auto desc = remote.local->descriptor();
+        overwriteHex(desc.hex, offset, value);
+        EXPECT_TRUE(api.importRemoteSegment(local.ctx, desc, {}, local.remote)
+                        .IsInvalidArgument())
+            << offset;
+        EXPECT_FALSE(local.remote);
+    };
+    rejectSegment(payload + offsetof(urma_seg_t, len), uint64_t{0});
+    rejectSegment(payload + offsetof(urma_seg_t, ubva.va), UINT64_MAX);
+    auto desc = remote.local->descriptor();
+    overwriteHex(desc.hex, payload + sizeof(urma_seg_t), uint32_t{1});
+    desc.hex += "00";
+    EXPECT_TRUE(api.importRemoteSegment(local.ctx, desc, {}, local.remote)
+                    .IsInvalidArgument());
+    EXPECT_EQ(fake::state.import_attempts, 0u);
+    EXPECT_TRUE(fake::state.segment_attempts.empty());
+}
+
+TEST(PhysicalRouting, JettyAndMemoryRequireTheSameUnambiguousPeerGraph) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide remote;
+    ASSERT_NO_FATAL_FAILURE(remote.open({1}));
+    const std::string eid = "fe80:0000:0001:0000:0000:0000:0000:0001";
+    const std::string absent = "fe80:0000:0001:0000:0000:0000:0000:0002";
+    using Graph = InstallPlan::PeerGraph;
+    const Graph match{{eid, absent}, {{eid}}}, other{{absent}, {{absent}}};
+    auto check = [&](std::vector<Graph> graphs, bool allowed) {
+        PeerSide side;
+        ub_reliability::Options opts;
+        opts.require_peer_ports = true;
+        ASSERT_NO_FATAL_FAILURE(
+            side.open({1}, true, true, opts, std::move(graphs)));
+        auto& api = *side.adapter;
+        auto status = api.bindJetty(side.jetty, remote.info);
+        side.bound = status.ok();
+        EXPECT_EQ(side.bound, allowed) << status.ToString();
+        status = api.importRemoteSegment(side.ctx, remote.local->descriptor(),
+                                         {}, side.remote);
+        EXPECT_EQ(status.ok(), allowed) << status.ToString();
+        if (!allowed) {
+            EXPECT_FALSE(side.remote);
+            EXPECT_EQ(fake::state.import_attempts, 0u);
+            EXPECT_TRUE(fake::state.segment_attempts.empty());
+        }
+    };
+    check({other}, false);
+    check({match, match}, false);
+    check({Graph{{eid}, {{eid}, {eid}}}}, false);
+    check({Graph{{eid}, {{absent}}}}, false);
+    // An omitted optional port does not invalidate the one published path.
+    check({other, match}, true);
+}
+
+TEST_F(ConnectedPeers, FailedDescriptorExportLeavesReleasableHandles) {
+    auto& api = *sender.adapter;
+    std::string wire;
+    fake::state.failure = fake::Failure::kExportFailed;
+    EXPECT_TRUE(api.exportJettyContext(sender.jetty, wire).IsRdmaError());
+    EXPECT_TRUE(wire.empty());
+    EXPECT_TRUE(api.exportJettyContext(sender.jetty, wire).ok());
+    LocalSegmentPtr local;
+    fake::state.failure = fake::Failure::kExportNull;
+    EXPECT_TRUE(api.registerLocalSegment(sender.ctx, 8192, 128, {}, local)
+                    .IsRdmaError());
+    ASSERT_TRUE(local);
+    EXPECT_TRUE(local->descriptor().hex.empty());
+    EXPECT_TRUE(api.unregisterLocalSegment(local).ok());
+}
+
+TEST_F(ConnectedPeers, RefreshRejectsReplacedAndWithdrawnPublications) {
+    auto& api = *sender.adapter;
+    auto different = receiver.info;
+    different.context = sender.info.context;
+    EXPECT_TRUE(
+        api.refreshJetty(sender.jetty, different).IsNeedsRefreshCache());
+    auto withdrawn = receiver.info;
+    withdrawn.rm_paths = {{"other remote", "other local"}};
+    EXPECT_TRUE(
+        api.refreshJetty(sender.jetty, withdrawn).IsNeedsRefreshCache());
+    EXPECT_TRUE(api.refreshJetty(sender.jetty, receiver.info).ok());
+    EXPECT_EQ(fake::state.import_attempts, 1u);
+}
+
+TEST(PhysicalRouting, CloseRetriesPendingNativeCleanup) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    for (auto deadline : {0, 1000}) {
+        ub_reliability::Options options;
+        options.stop_timeout = std::chrono::milliseconds(deadline);
+        auto api = reliableAdapter(options, {1}, false);
+        ASSERT_TRUE(api->initialize().ok());
+        BondingOptions opts;
+        opts.transport_mode = TransportMode::kRm;
+        ContextPtr ctx, duplicate;
+        ASSERT_TRUE(api->openContext(logicalNic(), opts, ctx).ok());
+        EXPECT_FALSE(api->openContext(logicalNic(), opts, duplicate).ok());
+        fake::state.failure = fake::Failure::kDeleteJetty;
+        if (!deadline) {
+            EXPECT_TRUE(api->closeContext(ctx).IsRdmaError());
+            ASSERT_TRUE(ctx);
+            EXPECT_GT(fake::state.live, 0);
+        }
+        EXPECT_TRUE(api->closeContext(ctx).ok());
+        EXPECT_FALSE(ctx);
+        EXPECT_EQ(fake::state.failure, fake::Failure::kNone);
+        EXPECT_TRUE(api->shutdown().ok());
+        EXPECT_EQ(fake::state.live, 0);
+    }
+}
+
+TEST_F(ConnectedPeers, RejectsForeignMemoryAndStoppedBindings) {
+    auto& api = *sender.adapter;
+    ASSERT_TRUE(receiver.adapter
+                    ->importRemoteSegment(receiver.ctx,
+                                          sender.local->descriptor(), {},
+                                          receiver.remote)
+                    .ok());
+    wr.remote_segment = receiver.remote;
+    EXPECT_TRUE(api.post(sender.jetty, {wr}, posted).IsInvalidArgument());
+    EXPECT_EQ(posted, 0u);
+    auto alias = receiver.remote;
+    EXPECT_TRUE(api.unimportRemoteSegment(alias).IsInvalidArgument());
+    EXPECT_EQ(alias, receiver.remote);
+    JettyPtr other;
+    ASSERT_TRUE(api.createJetty(sender.ctx, sender.queue, {}, other).ok());
+    ASSERT_TRUE(api.bindJetty(other, receiver.info).ok());
+    auto info = receiver.info;
+    info.same_target = other;
+    EXPECT_TRUE(api.refreshJetty(sender.jetty, info).IsInvalidArgument());
+    ASSERT_TRUE(api.unbindJetty(other).ok());
+    auto stale = other;
+    ASSERT_TRUE(api.deleteJetty(other).ok());
+    EXPECT_FALSE(stale->valid());
+    EXPECT_TRUE(api.unbindJetty(stale).IsInvalidArgument());
+    ASSERT_TRUE(api.quiesceJetty(sender.jetty, 0, out).ok());
+    EXPECT_TRUE(
+        api.refreshJetty(sender.jetty, receiver.info).IsInvalidArgument());
+    EXPECT_TRUE(fake::state.calls.empty());
+}
+
+TEST_F(ConnectedPeers, RejectAndCompletionForSamePostCannotBeReplayed) {
+    wr.operation = Operation::WRITE;
+    auto& api = *sender.adapter;
+    fake::state.complete_before_reject = true;
+    fake::state.reject = EIO;
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    EXPECT_EQ(posted, 1u);
+    for (int i = 0; i < 4 && out.empty(); ++i) {
+        ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    }
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().token, wr.token);
+    EXPECT_TRUE(out.front().execution_unknown);
+    EXPECT_FALSE(out.front().not_executed);
+    EXPECT_EQ(out.front().category, CompletionCategory::UNKNOWN_ERROR);
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+}
+
+TEST(PhysicalRouting, FailedOpenReturnsTheContextThatStillOwnsNativeQueues) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    fake::state.fail_create = 2;
+    fake::state.failure = fake::Failure::kDeleteJetty;
+    auto api = reliableAdapter({}, {1, 2}, false);
+    ASSERT_TRUE(api->initialize().ok());
+    ContextPtr ctx;
+    BondingOptions options;
+    options.transport_mode = TransportMode::kRm;
+    EXPECT_TRUE(api->openContext(logicalNic(), options, ctx).IsRdmaError());
+    ASSERT_TRUE(ctx);
+    EXPECT_GT(fake::state.live, 0);
+    EXPECT_TRUE(api->shutdown().IsRdmaError());
+    EXPECT_TRUE(api->closeContext(ctx).ok());
+    EXPECT_TRUE(api->shutdown().ok());
+    EXPECT_EQ(fake::state.live, 0);
+}
+
+TEST(PhysicalRouting, DirectModeRollsBackPartialImportsAndRetriesUnbind) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide local, remote;
+    ub_reliability::Options opts;
+    opts.pool_enabled = false;
+    opts.probe = [](auto) { return URMA_CR_SUCCESS; };
+    ASSERT_NO_FATAL_FAILURE(local.open({1, 2}, true, true, opts));
+    ASSERT_NO_FATAL_FAILURE(remote.open({1, 2}, true, false, opts));
+    auto& api = *local.adapter;
+    auto resources = fake::state.live;
+    fake::state.import_errors[{2, 2}] = EIO;
+    EXPECT_TRUE(api.bindJetty(local.jetty, remote.info).IsRdmaError());
+    EXPECT_EQ(fake::state.live, resources);
+    fake::state.import_errors.clear();
+    local.bound = api.bindJetty(local.jetty, remote.info).ok();
+    ASSERT_TRUE(local.bound);
+    resources = fake::state.live;
+    fake::state.segment_errors[{2, 2}] = EIO;
+    const auto& desc = remote.local->descriptor();
+    EXPECT_TRUE(api.importRemoteSegment(local.ctx, desc, {}, local.remote)
+                    .IsRdmaError());
+    EXPECT_FALSE(local.remote);
+    EXPECT_EQ(fake::state.live, resources);
+    fake::state.segment_errors.clear();
+    EXPECT_TRUE(
+        api.importRemoteSegment(local.ctx, desc, {}, local.remote).ok());
+    fake::state.fail_unimport_target = 1;
+    EXPECT_TRUE(api.unbindJetty(local.jetty).IsRdmaError());
+    EXPECT_TRUE(api.deleteJetty(local.jetty).IsRdmaError());
+    ASSERT_TRUE(api.unbindJetty(local.jetty).ok());
+    local.bound = false;
+}
+
+TEST(PhysicalRouting, UnknownEidsUseOnlyTheOrderedMapping) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide local, remote;
+    ASSERT_NO_FATAL_FAILURE(local.open({}, true, false));
+    ASSERT_NO_FATAL_FAILURE(remote.open({}, true, false));
+    local.bound = local.adapter->bindJetty(local.jetty, remote.info).ok();
+    ASSERT_TRUE(local.bound);
+    EXPECT_EQ(fake::state.import_attempts, 2u);
+    ASSERT_TRUE(local.adapter
+                    ->importRemoteSegment(local.ctx, remote.local->descriptor(),
+                                          {}, local.remote)
+                    .ok());
+    EXPECT_EQ(fake::state.segment_attempts.size(), 0u);
+}
+
+TEST(PhysicalRouting, ProbeDescriptorFailureDoesNotReplacePreviousPublication) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide side;
+    ASSERT_NO_FATAL_FAILURE(side.open({1}));
+    auto wire = side.info.context;
+    fake::state.failure = fake::Failure::kExportSegment;
+    EXPECT_TRUE(
+        side.adapter->exportJettyContext(side.jetty, wire).IsRdmaError());
+    EXPECT_EQ(wire, side.info.context);
+}
+
+TEST_F(ConnectedPeers, WaitingTransferMayExpireWithoutANativeRetry) {
+    auto& api = *sender.adapter;
+    fake::state.reject = EAGAIN;
+    wr.deadline_ns = steadyNowNs() + 50000000;
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    ASSERT_EQ(fake::state.calls.size(), 1u);
+    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(wr.deadline_ns)));
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().category, CompletionCategory::TIMEOUT);
+    EXPECT_TRUE(out.front().not_executed);
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+}
+
+TEST(PhysicalRouting, QueuedWriteReportsDeferredImportFailure) {
+    ASSERT_EQ(fake::state.live, 0);
+    fake::state = {};
+    PeerSide local, remote;
+    ub_reliability::Options opts;
+    opts.send_jettys_per_rail = 1;
+    ASSERT_NO_FATAL_FAILURE(local.open({1}, true, false, opts));
+    ASSERT_NO_FATAL_FAILURE(remote.open({1}, true, false));
+    auto& api = *local.adapter;
+    local.bound = api.bindJetty(local.jetty, remote.info).ok();
+    ASSERT_TRUE(local.bound);
+    const auto& desc = remote.local->descriptor();
+    RemoteSegmentPtr second;
+    ASSERT_TRUE(
+        api.importRemoteSegment(local.ctx, desc, {}, local.remote).ok());
+    ASSERT_TRUE(api.importRemoteSegment(local.ctx, desc, {}, second).ok());
+    WorkRequest wr;
+    wr.operation = Operation::WRITE;
+    wr.local_address = wr.remote_address = 4096;
+    wr.local_segment = local.local;
+    wr.remote_segment = local.remote;
+    wr.length = 16;
+    wr.token = 11;
+    size_t posted{};
+    ASSERT_TRUE(api.post(local.jetty, {wr}, posted).ok());
+    wr.remote_segment = second;
+    wr.token = 12;
+    ASSERT_TRUE(api.post(local.jetty, {wr}, posted).ok());
+    ASSERT_EQ(fake::state.calls.size(), 1u);
+    // Only the queued registration is pinned. An unrelated one may be released.
+    RemoteSegmentPtr unused;
+    ASSERT_TRUE(api.importRemoteSegment(local.ctx, desc, {}, unused).ok());
+    EXPECT_TRUE(api.unimportRemoteSegment(unused).ok());
+    fake::state.segment_errors[{1, 1}] = EIO;
+    fake::state.finish(0, 16);
+    std::vector<Completion> out;
+    ASSERT_TRUE(api.poll(local.queue, 2, out).ok());
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].category, CompletionCategory::SUCCESS);
+    EXPECT_EQ(out[1].category, CompletionCategory::MEMORY_ERROR);
+    EXPECT_TRUE(out[1].not_executed);
+    EXPECT_EQ(out[1].token, 12u);
+    EXPECT_EQ(fake::state.calls.size(), 1u);
+    EXPECT_TRUE(api.unimportRemoteSegment(second).ok());
+}
+
+TEST_F(ConnectedPeers, ForeignPublicationReturnsTokenForRetryAfterRefresh) {
+    auto& api = *sender.adapter;
+    RemoteSegmentPtr foreign;
+    ASSERT_TRUE(api.importRemoteSegment(sender.ctx, sender.local->descriptor(),
+                                        {}, foreign)
+                    .ok());
+    auto stale = wr;
+    stale.remote_segment = foreign;
+    EXPECT_TRUE(api.post(sender.jetty, {stale}, posted).IsNeedsRefreshCache());
+    EXPECT_EQ(posted, 0u);
+    EXPECT_TRUE(fake::state.calls.empty());
+    EXPECT_TRUE(api.unimportRemoteSegment(foreign).ok());
+    ASSERT_TRUE(api.post(sender.jetty, {wr}, posted).ok());
+    ASSERT_EQ(posted, 1u);
+    ASSERT_EQ(fake::state.calls.size(), 1u);
+    fake::state.finish(0, wr.length);
+    ASSERT_TRUE(api.poll(sender.queue, 1, out).ok());
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.front().token, wr.token);
+    EXPECT_EQ(out.front().category, CompletionCategory::SUCCESS);
+}
+
+TEST_F(ConnectedPeers, RejectsMalformedVersionedRefreshBeforeImport) {
+    // A versioned publication inserts the topology epoch before the count
+    // and one target epoch before each native descriptor.
+    constexpr size_t topology = sizeof(uint32_t) + 2 * sizeof(uint64_t);
+    constexpr size_t target = topology + sizeof(uint64_t) + sizeof(uint32_t);
+    auto info = receiver.info;
+    auto& wire = info.context;
+    ASSERT_GT(wire.size(), 2 * (topology + sizeof(uint32_t)));
+    overwriteHex(wire, 0, uint32_t{0x55424a04});
+    wire.insert(topology * 2, 2 * sizeof(uint64_t), '0');
+    wire.insert(target * 2, 2 * sizeof(uint64_t), '0');
+    auto& api = *sender.adapter;
+    auto reject = [&] {
+        EXPECT_TRUE(api.refreshJetty(sender.jetty, info).IsInvalidArgument());
+    };
+    reject();
+    overwriteHex(wire, topology, uint64_t{2});
+    reject();
+    overwriteHex(wire, target, uint64_t{2});
+    EXPECT_TRUE(api.refreshJetty(sender.jetty, info).IsNeedsRefreshCache());
+    wire[2 * target] = '!';
+    reject();
+    wire.resize(topology * 2);
+    reject();
+    EXPECT_EQ(fake::state.import_attempts, 1u);
+}
+
 }  // namespace
 }  // namespace mooncake::tent::ub

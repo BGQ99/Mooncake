@@ -321,6 +321,8 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
             return send.contains(old) ? number(send, old, val)
                                       : number(pool, key, val);
         };
+        // Either explicit serving key overrides the per-endpoint default.
+        if (p.pool) p.members = params.jetty_per_endpoint;
         CHECK_STATUS(renamed("business_desired_serving", "desired_per_context",
                              p.members));
         p.refill_extra = p.members;

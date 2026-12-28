@@ -31,7 +31,8 @@ urma_eid_info_t* urma_get_eid_list(urma_device_t* dev, uint32_t* count) {
     return &entry[id];
 }
 void urma_free_eid_list(urma_eid_info_t*) {}
-urma_status_t urma_query_device(urma_device_t*, urma_device_attr_t* attr) {
+urma_status_t urma_query_device(urma_device_t* device,
+                                urma_device_attr_t* attr) {
     *attr = {};
     auto& caps = attr->dev_cap;
     caps.max_jfc = 32;
@@ -44,6 +45,18 @@ urma_status_t urma_query_device(urma_device_t*, urma_device_attr_t* attr) {
     caps.max_jfs_rsge = 1;
     caps.trans_mode = URMA_TM_RM;
     caps.priority_info[0].tp_type.bs.ctp = 1;
+    if (fake::state.consume(fake::Failure::kPortDown)) {
+        attr->port_cnt = 1;
+        attr->port_attr[0].state = URMA_PORT_DOWN;
+    }
+    if (fake::state.consume(fake::Failure::kNoReceiveSge)) caps.max_jfr_sge = 0;
+    if (fake::state.consume(fake::Failure::kNoCtp))
+        caps.priority_info[0].tp_type.bs.ctp = 0;
+    if (fake::state.asymmetric_limits) {
+        const bool first = device->path[6] == '1';
+        caps.max_read_size = first ? 16384 : 4096;
+        caps.max_write_size = first ? 8192 : 16384;
+    }
     return URMA_SUCCESS;
 }
 urma_context_t* urma_create_context(urma_device_t* dev, uint32_t index) {

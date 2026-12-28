@@ -167,6 +167,17 @@ class UnavailableUrmaAdapter final : public UrmaAdapter {
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 
+// URMA packs major/minor/patch as 32/16/16 bits. Native segment
+// descriptors have a 32-bit API field, so encode the components as 8/8/16.
+// Never silently alias two SDK versions or discard the major on import.
+constexpr uint64_t kUrmaApiVersion = URMA_API_VERSION;
+constexpr uint64_t kUrmaMajor = kUrmaApiVersion >> 32;
+constexpr uint64_t kUrmaMinor = (kUrmaApiVersion >> 16) & 0xffff;
+static_assert(kUrmaMajor <= UINT8_MAX && kUrmaMinor <= UINT8_MAX,
+              "URMA API version does not fit the native segment descriptor");
+constexpr uint32_t kUrmaApiVersionWire = static_cast<uint32_t>(
+    (kUrmaMajor << 24) | (kUrmaMinor << 16) | (kUrmaApiVersion & 0xffff));
+
 Status nativeError(const char* operation, int native_status) {
     return Status::InternalError(std::string(operation) +
                                  " failed with URMA status " +
@@ -1134,7 +1145,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
    public:
     bool available() const noexcept override { return true; }
     uint32_t nativeApiVersion() const noexcept override {
-        return URMA_API_VERSION;
+        return kUrmaApiVersionWire;
     }
     size_t nativeSegmentDescriptorSize() const noexcept override {
         return sizeof(urma_seg_t);
@@ -1454,7 +1465,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
                              << length << std::dec;
 
         SegmentDescriptor descriptor;
-        descriptor.urma_api_version = URMA_API_VERSION;
+        descriptor.urma_api_version = kUrmaApiVersionWire;
         descriptor.urma_abi_size = sizeof(urma_seg_t);
         descriptor.hex = encodeHex(segment_context, segment_context_size);
         urma_put_seg_ctx(segment_context);
@@ -1483,7 +1494,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return Status::InvalidArgument(
                 "unsupported URMA segment descriptor schema");
         }
-        if (descriptor.urma_api_version != URMA_API_VERSION) {
+        if (descriptor.urma_api_version != kUrmaApiVersionWire) {
             return Status::InvalidArgument(
                 "URMA segment descriptor API version mismatch");
         }

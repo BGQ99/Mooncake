@@ -45,21 +45,6 @@ if(UB_RELIABILITY_DEVICE)
   endif()
 endif()
 
-if(BUILD_UNIT_TESTS)
-  add_executable(ub_reliability_host_api_test tests/pooled_host_api_test.cpp)
-  target_link_libraries(ub_reliability_host_api_test
-                        PRIVATE ub_reliability_portable)
-  add_test(NAME ub_reliability_host_api_test
-           COMMAND ub_reliability_host_api_test)
-  if(UB_RELIABILITY_DEVICE)
-    add_executable(ub_reliability_device_test tests/device_test.cpp
-                                              tests/fake_urma.cpp)
-    target_link_libraries(ub_reliability_device_test
-                          PRIVATE ub_reliability_device)
-    add_test(NAME ub_reliability_device_test COMMAND ub_reliability_device_test)
-  endif()
-endif()
-
 # A standalone installation is self-contained apart from Threads and the
 # native SDK. Avoid adding standalone artifacts to Mooncake's install rules.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -81,4 +66,8 @@ endif()
 
 if(TARGET tent_xport_ub AND TARGET ub_reliability_device)
   add_subdirectory(tent)
+endif()
+
+if(BUILD_UNIT_TESTS)
+  add_subdirectory(tests)
 endif()

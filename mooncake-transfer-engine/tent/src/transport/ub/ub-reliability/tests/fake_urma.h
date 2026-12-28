@@ -6,6 +6,7 @@
 #include "ub_reliability/device.h"
 
 #include <deque>
+#include <functional>
 #include <map>
 
 namespace fake {
@@ -21,8 +22,47 @@ struct Call {
     urma_jetty_t* jetty{};
     urma_jfc_t* jfc{};
 };
+// Each failure is consumed once so close and recovery can retry the same
+// handle.
+enum class Failure {
+    kNone,
+    kCreateJfc,
+    kCreateJfr,
+    kAllocateToken,
+    kDeleteJfc,
+    kDeleteJfr,
+    kDeleteJetty,
+    kUnregisterSegment,
+    kUnimportSegment,
+    kFreeToken,
+    kResetJetty,
+    kExportFailed,
+    kExportNull,
+    kExportShort,
+    kExportOversize,
+    kExportSegment,
+    kPortDown,
+    kNoReceiveSge,
+    kNoCtp
+};
+
+// A rejected post touches no bytes. A successful transfer may change memory
+// even when its completion never reaches the caller.
+struct LoopbackReply {
+    int reject{};
+    urma_cr_status_t status{URMA_CR_SUCCESS};
+    bool withhold{};
+};
+
 struct State {
-    bool loopback{}, hold_marker{};
+    Failure failure{};
+    bool consume(Failure step) {
+        if (failure != step) return false;
+        failure = Failure::kNone;
+        return true;
+    }
+    bool loopback{}, hold_marker{}, complete_before_reject{},
+        asymmetric_limits{};
     uint32_t next_id{10};
     int resets{}, sq_busy{}, non_ctp{};
     std::vector<uint32_t> lengths;
@@ -38,6 +78,7 @@ struct State {
     std::map<std::pair<uint32_t, uint8_t>, size_t> segment_attempts;
     void (*on_segment_import)(){};
     std::vector<Call> calls;
+    std::function<LoopbackReply(const Call&, size_t)> on_loopback;
     std::map<urma_jetty_t*, urma_jfc_t*> send_cq;
     std::map<urma_jfr_t*, urma_jfc_t*> recv_cq;
     std::map<urma_jfc_t*, std::deque<urma_cr_t>> cq;

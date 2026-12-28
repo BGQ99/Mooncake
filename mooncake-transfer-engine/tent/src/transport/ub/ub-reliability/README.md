@@ -70,8 +70,8 @@ one logical NIC at the first selected topology entry. Both peers need
 compatible settings, SDK ABI, byte order and ordered rail IDs. The V2 Jetty
 bootstrap carries the stable Jetty IDs and, when enabled, probe segments.
 The adapter supports polling and one-sided READ/WRITE. See the
-[default loader tests](tent/install_test.cpp) and the
-[explicit adapter tests](tent/adapter_test.cpp).
+[default loader tests](tests/install_test.cpp) and the
+[explicit adapter tests](tests/adapter_test.cpp).
 
 ### Per-path throughput
 

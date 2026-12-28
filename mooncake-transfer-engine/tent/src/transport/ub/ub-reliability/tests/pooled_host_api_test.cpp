@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ub_reliability/pooled_host_api.h"
+#include "ub_reliability/core/lane.h"
 
 #include <memory>
 #include <stdexcept>
@@ -15,6 +16,42 @@ namespace {
 void expect(bool condition) {
     if (!condition)
         throw std::runtime_error("pooled host API assertion failed");
+}
+
+void testStableLocalPortOrder() {
+    std::vector<rel::core::LocalPort> ports{
+        {1, 2, 0}, {2, 1, 64}, {3, 1, 16}, {4, 1, 16}};
+    rel::PathRouter::orderLocalPorts(ports);
+    std::vector<int> ordered;
+    for (const auto& port : ports) ordered.push_back(port.id);
+    expect(ordered == std::vector<int>({3, 4, 2, 1}));
+}
+
+void testPressureBeforeBandwidth() {
+    rel::core::PathScore a, b;
+    a.has_bandwidth_sample = b.has_bandwidth_sample = true;
+    a.ewma_bandwidth_bytes_per_second = 100;
+    b.ewma_bandwidth_bytes_per_second = 200;
+    expect(rel::core::betterPathScore(b, a));
+    b.target_inflight_bytes = 8;
+    expect(rel::core::betterPathScore(a, b));
+    a.path_inflight_bytes = 8;
+    expect(rel::core::betterPathScore(b, a));
+    b.normalized_quota_wrs = 1.0;
+    a.normalized_quota_wrs = 0.5;
+    expect(rel::core::betterPathScore(a, b));
+    b.quota_available = true;
+    expect(rel::core::betterPathScore(b, a));
+
+    a = b;
+    a.local_topology_id = 1;
+    b.local_topology_id = 2;
+    expect(rel::core::betterPathScore(a, b));
+    b.local_topology_id = 1;
+    a.remote_device_id = 5;
+    b.remote_device_id = 3;
+    expect(rel::core::betterPathScore(b, a));
+    expect(!rel::core::betterPathScore(a, a));
 }
 
 void testRouter() {
@@ -36,16 +73,28 @@ void testRouter() {
         expect(count <= rel::PathRouter::kBatch);
         for (size_t i = 0; i < count; ++i) out[i] = paths.at(begin + i);
     };
-    auto decision =
-        rel::PathRouter::select(paths.size(), 0, inspect, [&](size_t index) {
-            attempts.push_back(index);
-            // While acquiring the first choice, the runner-up faults.
-            paths[10].healthy = false;
-            return index != 9;
-        });
+    bool deny_all = false;
+    auto reserve = [&](size_t index) {
+        attempts.push_back(index);
+        // While acquiring the first choice, the runner-up faults.
+        paths[10].healthy = false;
+        return !deny_all && index != 9;
+    };
+    auto decision = rel::PathRouter::select(paths.size(), 0, inspect, reserve);
     expect(decision.index == 5 && decision.stale);
     expect(attempts == std::vector<size_t>({9, 5}));
     expect(decision.blocked == rel::Blocked::kNone);
+    deny_all = true;
+    attempts.clear();
+    decision = rel::PathRouter::select(paths.size(), 0, inspect, reserve);
+    expect(!decision.index && decision.blocked == rel::Blocked::kQuota);
+    expect(attempts.size() == 6);
+    paths[0].healthy = true;
+    attempts.clear();
+    decision = rel::PathRouter::select(1, 0, inspect, reserve);
+    expect(!decision.index && decision.blocked == rel::Blocked::kQuota);
+    expect(attempts == std::vector<size_t>({0}));
+    paths[0].healthy = false;
     auto forbidden = [](size_t) {
         throw std::logic_error("unusable path");
         return false;
@@ -76,6 +125,9 @@ void testRouter() {
     paths[2].stale = true;
     expect(rel::PathRouter::planResolution(paths, 6, 2, 0).order ==
            std::vector<size_t>({3, 0}));
+    paths[3].reachable = false;
+    expect(rel::PathRouter::planResolution(paths, 6, 2, 0).order ==
+           std::vector<size_t>({0}));
 }
 
 struct FakeHost;
@@ -103,7 +155,10 @@ struct FakeHost final : rel::PooledHost {
                              const rel::Request& request,
                              const rel::Lease&) override {
         ++posts;
+        if (throw_post) throw std::runtime_error("post failed");
         if (inline_completion) {
+            expect(!owner.needsFence(token));
+            expect(!owner.tryFinalize(token, true));
             owner.onCompletion(token, true, request.length);
         }
         return acceptance;
@@ -119,6 +174,8 @@ struct FakeHost final : rel::PooledHost {
     rel::PostAcceptance acceptance{rel::PostAcceptance::kAccepted};
     rel::PathId deny_path{0};
     bool inline_completion{false};
+    bool throw_post{}, throw_fence{}, invalid_lease{};
+    bool stop_during_lease{}, stop_during_claim{};
     bool fault_during_lease{false};
     bool claim_ok{true};
     bool recover_during_claim{false};
@@ -133,15 +190,18 @@ struct FakeHost final : rel::PooledHost {
 std::optional<rel::Lease> FakeLanePool::tryLease(const rel::Candidate& path,
                                                  const rel::Request&) {
     ++host.lease_calls;
+    if (host.stop_during_lease) host.owner.beginStop();
     if (host.deny_path == path.id) return std::nullopt;
     if (host.fault_during_lease) {
         expect(host.owner.publishPath(
             {path.id, path.generation, 2, true, rel::PathHealth::kFaulted}));
     }
-    return rel::Lease{std::make_shared<int>(1), nullptr, 9, 1};
+    return rel::Lease{std::make_shared<int>(1), nullptr, 9,
+                      host.invalid_lease ? 0u : 1u};
 }
 
 bool FakeLanePool::claimPost(const rel::Candidate& path, const rel::Lease&) {
+    if (host.stop_during_claim) host.owner.beginStop();
     if (host.recover_during_claim) {
         expect(host.owner.observePath(path, rel::PathHealth::kFaulted) != 0);
         expect(host.owner.observePath(path, rel::PathHealth::kEligible) != 0);
@@ -158,6 +218,7 @@ bool FakeLanePool::requestFence(rel::AttemptToken token,
                                 const rel::Lease& lease) {
     expect(lease.valid());
     ++host.fence_requests;
+    if (host.throw_fence) throw std::runtime_error("fence failed");
     if (host.fence_schedules) host.owner.onFence(token);
     return host.fence_schedules;
 }
@@ -295,6 +356,34 @@ void testFaultBetweenSelectionAndPost() {
            host.unused_releases == 1);
 }
 
+void testInvalidLeaseAndProviderExceptions() {
+    rel::PooledReliability core;
+    expect(core.publishPath({1, 1, 1, true, rel::PathHealth::kEligible}));
+    FakeHost host(core);
+    auto path = candidate(1);
+    host.invalid_lease = true;
+    auto invalid = core.submit(path, {1, 8}, host.lane, host);
+    expect(invalid.code == rel::SubmitCode::kUnavailable && !invalid.token);
+    expect(host.unused_releases == 1 && host.abandoned_attempts == 1);
+    expect(host.posts == 0 && core.openAttempts().empty());
+
+    host.invalid_lease = false;
+    host.throw_post = true;
+    host.throw_fence = true;
+    auto result =
+        core.submit(path, {2, 8, rel::Operation::kWrite}, host.lane, host);
+    expect(result.code == rel::SubmitCode::kSubmitted &&
+           core.needsFence(result.token));
+    expect(!core.requestFence(result.token));
+    expect(!core.tryFinalize(result.token, true));
+    host.throw_fence = false;
+    expect(core.requestFence(result.token));
+    auto done = core.tryFinalize(result.token, true);
+    expect(done && done->execution == rel::Execution::kUnknown &&
+           done->lease_disposition == rel::LeaseDisposition::kRetire);
+    expect(host.posts == 1 && host.fence_requests == 2);
+}
+
 void testFenceRetryAndHandlerLifetime() {
     rel::PooledReliability core;
     expect(core.publishPath({11, 1, 1, true, rel::PathHealth::kEligible}));
@@ -396,9 +485,133 @@ void testFencePolicies() {
     expect(done && done->lease_disposition == rel::LeaseDisposition::kRetire);
 }
 
+void testGenerationChangeFencesOnlyAffectedAttempts() {
+    using rel::PathHealth;
+    rel::PooledReliability core;
+    FakeHost host(core);
+    expect(!core.publishPath({0, 1, 1, true, PathHealth::kEligible}));
+    expect(!core.publishPath({1, 0, 1, true, PathHealth::kEligible}));
+    expect(!core.publishPath({1, 1, 0, true, PathHealth::kEligible}));
+    expect(!core.observePath({0, 1}, PathHealth::kEligible));
+    expect(!core.observePath({1, 0}, PathHealth::kEligible));
+    expect(core.observePath({1, 1}, PathHealth::kEligible));
+    expect(core.observePath({2, 1}, PathHealth::kEligible));
+    expect(core.publishPath({3, 1, UINT64_MAX, true, PathHealth::kEligible}));
+    expect(!core.observePath({3, 1}, PathHealth::kFaulted));
+    expect(!core.submit(candidate(1), {0, 32}, host.lane, host).token);
+    auto a = core.submit(candidate(1), {1, 32}, host.lane, host);
+    auto b = core.submit(candidate(2), {2, 32}, host.lane, host);
+    expect(a.token && b.token);
+    expect(!core.requestFence(b.token));
+    expect(core.observePath({1, 2}, PathHealth::kEligible));
+    expect(core.needsFence(a.token) && !core.needsFence(b.token));
+    expect(core.requestFence(a.token));
+    expect(!core.needsFence(a.token) && !core.requestFence(a.token));
+    expect(core.tryFinalize(a.token, true).has_value());
+    core.onCompletion(b.token, true, 32);
+    expect(core.tryFinalize(b.token, false).has_value());
+    core.onFence(a.token);
+    core.onHandlerEnter(a.token);
+    core.onHandlerExit(a.token);
+    core.reportFault(a.token);
+    expect(!core.needsFence(a.token) && !core.requestFence(a.token));
+    expect(!core.progress(b.token, true));
+}
+
+void testPostClaimRejectsInvalidLease() {
+    using rel::core::checkClaim;
+    using rel::core::ClaimClosed;
+    expect(checkClaim(true, true, 1, 1, 1, 1) == ClaimClosed::kPoolStopping);
+    expect(checkClaim(false, false, 1, 1, 1, 1) == ClaimClosed::kMemberRetired);
+    expect(checkClaim(false, true, 2, 1, 1, 1) ==
+           ClaimClosed::kGenerationMoved);
+    expect(checkClaim(false, true, 1, 1, 2, 1) ==
+           ClaimClosed::kErrorEpochMoved);
+}
+
+void testStopBetweenLeaseAndSubmission() {
+    enum Stage { kDeniedLease, kGrantedLease, kClaim };
+    for (auto stage : {kDeniedLease, kGrantedLease, kClaim}) {
+        rel::PooledReliability core;
+        FakeHost host(core);
+        auto path = candidate(1);
+        expect(core.observePath(path, rel::PathHealth::kEligible));
+        host.stop_during_lease = stage != kClaim;
+        host.stop_during_claim = stage == kClaim;
+        if (stage == kDeniedLease) host.deny_path = path.id;
+        auto result = core.submit(path, {1, 32}, host.lane, host);
+        expect(!result.token && host.lease_calls == 1 && !host.posts);
+        expect(result.code == (stage == kDeniedLease
+                                   ? rel::SubmitCode::kStopping
+                                   : rel::SubmitCode::kUnavailable));
+        expect(host.unused_releases == (stage == kDeniedLease ? 0 : 1));
+        expect(host.abandoned_attempts == host.unused_releases);
+        expect(core.openAttempts().empty());
+    }
+}
+
+void testRetireLeaseWhenPoolClosesOrPathFaults() {
+    enum Cause { kFault, kStop, kInvalidLease };
+    for (auto result :
+         {rel::PostAcceptance::kNotAccepted, rel::PostAcceptance::kAccepted}) {
+        for (auto cause : {kFault, kStop, kInvalidLease}) {
+            rel::PooledReliability core;
+            FakeHost host(core);
+            auto path = candidate(3);
+            expect(core.observePath(path, rel::PathHealth::kEligible));
+            host.acceptance = result;
+            auto token = core.submit(path, {1, 8}, host.lane, host).token;
+            expect(token);
+            core.onHandlerExit(token);
+            const bool accepted = result == rel::PostAcceptance::kAccepted;
+            if (accepted) core.onCompletion(token, true, 8);
+            if (cause == kFault) core.reportFault(token);
+            if (cause == kStop) core.beginStop();
+            expect(!core.needsFence(token));
+            auto done = core.tryFinalize(token, cause != kInvalidLease);
+            expect(done &&
+                   done->lease_disposition == rel::LeaseDisposition::kRetire);
+            expect(done->execution == (accepted
+                                           ? rel::Execution::kSucceeded
+                                           : rel::Execution::kNotExecuted));
+            expect(core.openAttempts().empty());
+        }
+    }
+}
+
+void testAmbiguousPostDoesNotWaitForDeadlineAfterStopOrDuplicate() {
+    for (bool stop : {false, true}) {
+        rel::PooledReliability core;
+        FakeHost host(core);
+        auto path = candidate(7);
+        expect(core.observePath(path, rel::PathHealth::kEligible));
+        host.acceptance = rel::PostAcceptance::kUnknown;
+        auto token = core.submit(path, {1, 64}, host.lane, host).token;
+        core.onCompletion(token, true, 64);
+        const auto wait = rel::FencePolicy::kWaitForDeadline;
+        expect(!core.requestFence(token, wait));
+        if (stop)
+            core.beginStop();
+        else
+            core.onCompletion(token, true, 64);
+        expect(core.requestFence(token, wait));
+        expect(!core.requestFence(token, wait) && host.fence_requests == 1);
+        auto done = core.tryFinalize(token, true);
+        expect(done && done->execution == rel::Execution::kUnknown);
+    }
+}
+
 }  // namespace
 
 int main() {
+    testStopBetweenLeaseAndSubmission();
+    testRetireLeaseWhenPoolClosesOrPathFaults();
+    testAmbiguousPostDoesNotWaitForDeadlineAfterStopOrDuplicate();
+    testGenerationChangeFencesOnlyAffectedAttempts();
+    testPostClaimRejectsInvalidLease();
+    testInvalidLeaseAndProviderExceptions();
+    testStableLocalPortOrder();
+    testPressureBeforeBandwidth();
     testRouter();
     testFaultAndRecoveryDuringClaim();
     testFencePolicies();
