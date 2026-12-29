@@ -81,8 +81,8 @@ Status encodeBufferMetadata(const UbBufferMetadata& metadata,
             return Status::InvalidArgument("Invalid UB chip region" LOC_MARK);
         }
         chip_bytes += region.size;
-        chip_regions.push_back(
-            {{"size", region.size}, {"chip_id", region.chip_id}});
+        chip_regions.push_back({{"size", region.size},
+                                {"chip_id", region.chip_id}});
     }
     if (!metadata.chip_regions.empty() && chip_bytes != metadata.length) {
         return Status::InvalidArgument("Incomplete UB chip regions" LOC_MARK);
@@ -129,18 +129,16 @@ Status decodeBufferMetadata(std::string_view encoded,
             for (const auto& item : value.at("chip_regions")) {
                 const auto size = item.at("size").get<uint64_t>();
                 const int chip = item.at("chip_id").get<int>();
-                if (size == 0 || size > parsed.length - covered || chip <= 0 ||
-                    chip > kUnboundChip) {
-                    return Status::InvalidMetadataType(
-                        "Invalid UB chip region");
+                if (size == 0 || size > parsed.length - covered ||
+                    chip <= 0 || chip > kUnboundChip) {
+                    return Status::InvalidMetadataType("Invalid UB chip region");
                 }
                 covered += size;
                 parsed.chip_regions.push_back(
                     {size, static_cast<uint8_t>(chip)});
             }
             if (!parsed.chip_regions.empty() && covered != parsed.length) {
-                return Status::InvalidMetadataType(
-                    "Incomplete UB chip regions");
+                return Status::InvalidMetadataType("Incomplete UB chip regions");
             }
         }
         const int permission = value.at("permission").get<int>();
@@ -171,8 +169,13 @@ Status decodeBufferMetadata(std::string_view encoded,
             const auto& descriptor = item.at("descriptor");
             segment.descriptor.schema_version =
                 descriptor.at("schema_version").get<uint32_t>();
-            segment.descriptor.urma_api_version =
-                descriptor.at("urma_api_version").get<uint32_t>();
+            const auto& api = descriptor.at("urma_api_version");
+            if (!api.is_number_unsigned() || api.get<uint64_t>() > UINT32_MAX) {
+                return Status::InvalidMetadataType(
+                    "Invalid URMA API version in UB segment "
+                    "descriptor" LOC_MARK);
+            }
+            segment.descriptor.urma_api_version = api.get<uint32_t>();
             segment.descriptor.urma_abi_size =
                 descriptor.at("urma_abi_size").get<uint32_t>();
             segment.descriptor.hex = descriptor.at("hex").get<std::string>();
@@ -532,8 +535,8 @@ Status UbBufferManager::findLocal(uint64_t address, size_t length,
     result = LocalSegmentRef{findContext(local_topology_id), segment->second,
                              it->second.generation, it->first.base,
                              it->first.length};
-    result.chip_id =
-        chipForRange(it->second.chip_regions, address - it->first.base, length);
+    result.chip_id = chipForRange(it->second.chip_regions,
+                                 address - it->first.base, length);
     return Status::OK();
 }
 

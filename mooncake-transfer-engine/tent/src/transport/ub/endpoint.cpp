@@ -2,30 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tent/transport/ub/endpoint.h"
-#include "tent/transport/ub/target_registry.h"
-
-#include "tent/transport/ub/bootstrap.h"
-
-#include "jetty_pool.h"
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <exception>
-#include <functional>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <utility>
 
 namespace mooncake::tent::ub {
 namespace {
-
-uint64_t descriptorHash(const UbBootstrapDesc& descriptor) {
-    UbBootstrapDesc content = descriptor;
-    content.reply_msg.clear();
-    return std::hash<std::string>{}(nlohmann::json(content).dump());
-}
 
 uint64_t generationSeed() {
     const auto wall = static_cast<uint64_t>(
@@ -47,6 +34,8 @@ bool samePeer(const UbBootstrapDesc& lhs, const UbBootstrapDesc& rhs) {
     return lhs.protocol_version == rhs.protocol_version &&
            lhs.local_eid == rhs.local_eid && lhs.jetty_ids == rhs.jetty_ids &&
            lhs.jetty_uasids == rhs.jetty_uasids &&
+           lhs.jetty_contexts == rhs.jetty_contexts &&
+           lhs.trans_mode == rhs.trans_mode &&
            lhs.endpoint_generation == rhs.endpoint_generation;
 }
 
@@ -89,21 +78,13 @@ UbEndpoint::~UbEndpoint() {
     if (!status.ok() || outstanding_wrs_.load(std::memory_order_relaxed) != 0) {
         // A caller that drops the final endpoint reference after a failed
         // native fence must not let Jetty destructors force RESET/delete. A
-        // process-lifetime quarantine is safer than DMA-after-free. Imported
-        // RM targets are quarantined together with the Jettys: a WR that was
-        // never proven complete may still reference them.
+        // process-lifetime quarantine is safer than DMA-after-free.
         static auto* leaked = new std::vector<JettyPtr>();
-        static auto* leaked_targets = new std::vector<RemoteTargetPtr>();
         static auto* leaked_mutex = new std::mutex();
         std::scoped_lock lock(lifecycle_mutex_, *leaked_mutex);
         leaked->insert(leaked->end(), std::make_move_iterator(jetties_.begin()),
                        std::make_move_iterator(jetties_.end()));
         jetties_.clear();
-        leaked_targets->insert(
-            leaked_targets->end(),
-            std::make_move_iterator(imported_targets_.begin()),
-            std::make_move_iterator(imported_targets_.end()));
-        imported_targets_.clear();
     }
 }
 
@@ -115,59 +96,15 @@ Status UbEndpoint::resetAndUnbindLocked() {
     Status first_error = Status::OK();
     if (!adapter_) return first_error;
 
-    // Recomputed on every pass: jetty_reset_ok_ records which Jettys proved
-    // drained (RESET succeeded), which is the gate for returning a Jetty to
-    // the context send-Jetty pool instead of deleting it.
-    jetty_reset_ok_.assign(jetties_.size(), false);
-    for (size_t index = jetties_.size(); index > 0;) {
-        --index;
-        auto& jetty = jetties_[index];
-        if (!jetty) continue;
-        auto reset_status = adapter_->resetJetty(jetty);
+    for (auto it = jetties_.rbegin(); it != jetties_.rend(); ++it) {
+        if (!*it) continue;
+        auto reset_status = adapter_->resetJetty(*it);
         rememberFirstError(reset_status, first_error);
         // Unimporting a peer before RESET succeeds can sever resources still
         // referenced by hardware. Keep this Jetty intact for a retry.
         if (!reset_status.ok()) continue;
-        jetty_reset_ok_[index] = true;
-        // RM Legacy never calls bindJetty/unbindJetty: WRs reference explicit
-        // imported targets instead of a bound remote Jetty. RESET remains part
-        // of the accepted provider delete contract for this Jetty.
-        if (!rmMode()) {
-            rememberFirstError(adapter_->unbindJetty(jetty), first_error);
-        }
+        rememberFirstError(adapter_->unbindJetty(*it), first_error);
     }
-    return first_error;
-}
-
-Status UbEndpoint::unimportTargetsLocked(bool retry_retained) {
-    Status first_error = Status::OK();
-    // Pooled rm_pool (C04 / v3): the shared imports are owned by the Context
-    // registry, which reclaims an entry once it is retired and its last
-    // reference drops (Context shutdown retires every entry). This endpoint
-    // only drops its own references here.
-    if (!imported_target_refs_.empty()) {
-        imported_target_refs_.clear();
-        imported_target_registry_.reset();
-        return first_error;
-    }
-    auto registry = context_ ? context_->targetRegistry() : nullptr;
-    if (!registry) {
-        return Status::InternalError(
-            "UB endpoint cannot unimport RM targets without a Context target "
-            "registry" LOC_MARK);
-    }
-    if (imported_targets_.empty()) {
-        // A previous retire already released this incarnation's references but
-        // a provider unimport failed. The handle lives in the registry's
-        // quarantine; a retire retry is the place that retries it.
-        return retry_retained ? registry->drainRetained() : Status::OK();
-    }
-    // Release this incarnation's references. The registry unimports the native
-    // target on the last release and retains a failed unimport as quarantine,
-    // so this endpoint never drops a handle blindly.
-    const Status status = registry->releaseAll(imported_targets_);
-    rememberFirstError(status, first_error);
-    imported_targets_.clear();
     return first_error;
 }
 
@@ -182,36 +119,16 @@ Status UbEndpoint::deleteJettysLocked() {
     // is still busy). Remove only handles whose deletion succeeded. Failed
     // handles and their JFC association remain owned by this endpoint so the
     // next retire()/clear()/uninstall() attempt can retry the exact resource.
-    const auto pool = context_ ? context_->jettyPool() : nullptr;
     std::vector<bool> deleted(jetties_.size(), false);
-    std::vector<JettyPtr> pooled_jetties;
-    std::vector<size_t> pooled_jfc_indices;
     for (size_t index = jetties_.size(); index > 0; --index) {
         auto& jetty = jetties_[index - 1];
         if (!jetty) {
             deleted[index - 1] = true;
             continue;
         }
-        if (pool && index - 1 < jetty_reset_ok_.size() &&
-            jetty_reset_ok_[index - 1]) {
-            // Simple Jetty reuse (RM Legacy only): a Jetty whose RESET
-            // succeeded is proven drained, so it returns to the context pool
-            // instead of being deleted. A future incarnation re-leasing it
-            // posts new WRs with its own imported targets, so the old
-            // targets can still be unimported right after this loop.
-            pooled_jetties.push_back(std::move(jetty));
-            pooled_jfc_indices.push_back(index - 1 < jfc_indices_.size()
-                                             ? jfc_indices_[index - 1]
-                                             : size_t{0});
-            deleted[index - 1] = true;
-            continue;
-        }
         auto status = adapter_->deleteJetty(jetty);
         rememberFirstError(status, first_error);
         deleted[index - 1] = status.ok();
-    }
-    if (pool && !pooled_jetties.empty()) {
-        pool->release(std::move(pooled_jetties), std::move(pooled_jfc_indices));
     }
 
     std::vector<JettyPtr> retained_jetties;
@@ -242,22 +159,8 @@ Status UbEndpoint::failLocked(Status status) {
     lifecycle_status_ = status;
     state_.store(State::kFailed, std::memory_order_release);
 
-    // Roll back native dependencies in reverse creation order. Imported RM
-    // targets are released only after every Jetty that could reference them
-    // has been deleted.
     rememberFirstError(resetAndUnbindLocked(), retire_status_);
     rememberFirstError(deleteJettysLocked(), retire_status_);
-    // Pooled receive side: the shared target is registry-owned, so this
-    // incarnation only drops its reference (the registry destroys it after the
-    // last reference and proven destruction).
-    if (local_target_ref_.valid()) {
-        local_target_ref_ = UbLocalPortTargetRef{};
-        local_target_registry_.reset();
-    }
-    if (jetties_.empty()) {
-        rememberFirstError(unimportTargetsLocked(/*retry_retained=*/false),
-                           retire_status_);
-    }
     return lifecycle_status_;
 }
 
@@ -298,58 +201,14 @@ Status UbEndpoint::prepare() {
                                     "device capability" LOC_MARK));
     }
 
-    // rm_pool receive side (C04 / C05.1): one LocalPortTarget per configured
-    // port, shared by every endpoint of this Context. The endpoint references
-    // it instead of creating its own native Jetties; posting always leases a
-    // Context pool member, so this target is never used as a send Jetty.
-    if (auto registry = context_->localPortTargetRegistry()) {
-        const auto& device = context_->deviceInfo();
-        UbLocalPortTargetDesc desc;
-        desc.port_id = device.topology_name;
-        desc.target_epoch = context_->incarnation();
-        desc.target_identity =
-            makePhysicalDeviceIdentity(device.native_device_path, device.eid);
-        desc.profile.trans_mode = kUrmaTransportModeRm;
-        desc.profile.target_type = kUrmaTargetTypeJetty;
-        desc.profile.tp_type = kUrmaTpTypeCtp;
-        UbTargetAcquireDisposition disposition{};
-        UbLocalPortTargetRef reference;
-        auto status = registry->acquire(desc, UbTargetReferenceRole::kEndpoint,
-                                        reference, disposition);
-        if (!status.ok()) return failLocked(std::move(status));
-        if (disposition == UbTargetAcquireDisposition::kCapacity ||
-            disposition == UbTargetAcquireDisposition::kDeferred) {
-            return failLocked(Status::TooManyRequests(
-                "UB shared receive target is not ready; retry later" LOC_MARK));
-        }
-        if (disposition != UbTargetAcquireDisposition::kReady ||
-            !reference.valid()) {
-            return failLocked(Status::InvalidArgument(
-                "UB shared receive target was rejected for this epoch" LOC_MARK));
-        }
-        local_target_registry_ = std::move(registry);
-        local_target_ref_ = std::move(reference);
-        lifecycle_status_ = Status::OK();
-        state_.store(State::kPrepared, std::memory_order_release);
-        return Status::OK();
-    }
-
-    // Simple send-Jetty reuse (RM Legacy only): lease the whole set from the
-    // context pool when attached. Acquisition is atomic — on failure this
-    // incarnation holds nothing, so failLocked() has no Jetties to clean up.
-    if (auto pool = context_->jettyPool()) {
-        auto status = pool->acquire(jetty_count_, jetties_, jfc_indices_);
-        if (!status.ok()) return failLocked(std::move(status));
-        jetty_reset_ok_.assign(jetties_.size(), false);
-        lifecycle_status_ = Status::OK();
-        state_.store(State::kPrepared, std::memory_order_release);
-        return Status::OK();
-    }
-
     jetties_.reserve(jetty_count_);
     jfc_indices_.reserve(jetty_count_);
     for (uint32_t index = 0; index < jetty_count_; ++index) {
-        const size_t jfc_index = index % context_->jfcs().size();
+        // Unpooled RM rotates across the context's JFCs even when each
+        // endpoint owns one Jetty. A RESET Jetty is never posted again.
+        const size_t jfc_index = jetty_options_.rotate_jfc
+                                     ? context_->nextJfcIndex()
+                                     : index % context_->jfcs().size();
         auto jfc = context_->jfc(jfc_index);
         if (!jfc || !jfc->valid()) {
             return failLocked(Status::InvalidArgument(
@@ -383,7 +242,6 @@ Status UbEndpoint::prepare() {
         jetties_.push_back(std::move(jetty));
         jfc_indices_.push_back(jfc_index);
     }
-    jetty_reset_ok_.assign(jetties_.size(), false);
 
     lifecycle_status_ = Status::OK();
     state_.store(State::kPrepared, std::memory_order_release);
@@ -392,13 +250,46 @@ Status UbEndpoint::prepare() {
 
 Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (rmMode()) {
-        return Status::InvalidArgument(
-            "RM Legacy endpoints must use bindRm, not RC bind" LOC_MARK);
-    }
     const State current = state_.load(std::memory_order_relaxed);
+    if (!peer.rm_paths.empty() &&
+        (peer.rm_paths.size() != jetties_.size() ||
+         std::any_of(peer.rm_paths.begin(), peer.rm_paths.end(),
+                     [](const auto& paths) { return paths.empty(); })))
+        return Status::InvalidArgument("Incomplete UB RM path response");
+    auto remoteInfo = [&](size_t i) {
+        RemoteJettyInfo remote;
+        remote.eid = peer.local_eid;
+        remote.id = peer.jetty_ids[i];
+        remote.uasid = peer.jetty_uasids[i];
+        remote.transport_mode = context_->transportMode();
+        remote.context = peer.jetty_contexts[i];
+        if (!peer.rm_paths.empty()) remote.rm_paths = peer.rm_paths[i];
+        if (i && remote.context == peer.jetty_contexts.front() &&
+            (peer.rm_paths.empty() || remote.rm_paths == peer.rm_paths.front()))
+            remote.same_target = jetties_.front();
+        return remote;
+    };
     if (current == State::kReady) {
-        if (samePeer(peer_, peer)) return Status::OK();
+        if (samePeer(peer_, peer) && peer.reply_msg.empty()) {
+            // The same generation can only gain ready physical paths.
+            // Never post through a withdrawn pair using a cached handle.
+            for (size_t i = 0; i < peer_.rm_paths.size(); ++i) {
+                if (peer.rm_paths.empty())
+                    return Status::InvalidArgument("Missing RM path response");
+                const auto& ready = peer.rm_paths[i];
+                for (const auto& path : peer_.rm_paths[i])
+                    if (std::find(ready.begin(), ready.end(), path) ==
+                        ready.end())
+                        return Status::InvalidArgument("RM path withdrawn");
+            }
+            for (size_t i = 0; i < jetties_.size(); ++i) {
+                auto status =
+                    adapter_->refreshJetty(jetties_[i], remoteInfo(i));
+                if (!status.ok()) return status;
+            }
+            peer_.rm_paths = peer.rm_paths;
+            return Status::OK();
+        }
         return Status::InvalidArgument(
             "UB endpoint is already bound to another peer generation" LOC_MARK);
     }
@@ -413,7 +304,7 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
         return failLocked(Status::RpcServiceError(
             std::string("Peer rejected UB bootstrap: ") + peer.reply_msg));
     }
-    if (peer.protocol_version != 1) {
+    if (peer.protocol_version != UbBootstrapDesc::kProtocolVersion) {
         return failLocked(Status::InvalidArgument(
             "Unsupported UB bootstrap protocol version" LOC_MARK));
     }
@@ -427,11 +318,22 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
             Status::InvalidArgument("Peer UB bootstrap Jetty count does not "
                                     "match local endpoint" LOC_MARK));
     }
-    if (!peer.jetty_uasids.empty() &&
-        peer.jetty_uasids.size() != jetties_.size()) {
+    if (peer.jetty_uasids.size() != jetties_.size()) {
         return failLocked(
             Status::InvalidArgument("Peer UB bootstrap UASID count does not "
                                     "match local endpoint" LOC_MARK));
+    }
+    if (peer.jetty_contexts.size() != jetties_.size()) {
+        return failLocked(Status::InvalidArgument(
+            "Peer UB bootstrap rjetty context count does not match local "
+            "endpoint" LOC_MARK));
+    }
+    const std::string local_mode =
+        transportModeName(context_->transportMode());
+    if (peer.trans_mode != local_mode) {
+        return failLocked(Status::InvalidArgument(
+            "Peer UB bootstrap transport mode does not match local mode: " +
+            peer.trans_mode + " != " + local_mode + LOC_MARK));
     }
 
     for (size_t index = 0; index < jetties_.size(); ++index) {
@@ -439,31 +341,10 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
             return failLocked(Status::InvalidArgument(
                 "Peer UB bootstrap contains a zero Jetty ID" LOC_MARK));
         }
-        if (rmMode()) {
-            // RM Legacy: a local Jetty is never bound to a remote one; the WR
-            // carries its target per post (see rmTarget()). The peer
-            // descriptor is still validated above and kept as the target
-            // identity, so the pooled path can post through a leased member.
-            //
-            // Review M9: an RM WR can only target a peer whose receive side is
-            // RM as well. Peers advertise it as an extra capability string; a
-            // peer that does not is rejected fail-closed instead of producing a
-            // silently unusable target.
-            const auto rm_capability =
-                std::find(peer.capabilities.begin(), peer.capabilities.end(),
-                          kUbCapabilityRmTransport);
-            if (rm_capability == peer.capabilities.end()) {
-                return failLocked(Status::InvalidArgument(
-                    "Peer UB bootstrap does not advertise RM transport; an "
-                    "RM endpoint cannot target it" LOC_MARK));
-            }
-            continue;
-        }
-        RemoteJettyInfo remote;
-        remote.eid = peer.local_eid;
-        remote.id = peer.jetty_ids[index];
-        if (!peer.jetty_uasids.empty()) {
-            remote.uasid = peer.jetty_uasids[index];
+        auto remote = remoteInfo(index);
+        if (remote.context.empty()) {
+            return failLocked(Status::InvalidArgument(
+                "Peer UB bootstrap contains an empty rjetty context" LOC_MARK));
         }
         auto status = adapter_->bindJetty(jetties_[index], remote);
         if (!status.ok()) return failLocked(std::move(status));
@@ -476,224 +357,12 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
     return Status::OK();
 }
 
-Status UbEndpoint::bindRm(const UbBootstrapDesc& peer,
-                          const UbExpectedPeerIdentity& expected) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!rmMode()) {
-        return Status::InvalidArgument(
-            "RC legacy endpoints must use bind, not bindRm" LOC_MARK);
-    }
-    const State current = state_.load(std::memory_order_relaxed);
-    if (current == State::kReady) {
-        // P1-02: classify a repeated RM bootstrap against the incumbent with
-        // the full v2 content and hierarchical generation comparison instead
-        // of the RM-blind samePeer(). Every non-duplicate outcome preserves
-        // the incumbent: stale/conflict are rejected, and a newer peer
-        // generation turns over through retire + a fresh incarnation rather
-        // than an in-place rebind that could unimport targets still
-        // referenced by in-flight WRs.
-        UbBootstrapGenerationComparison comparison =
-            UbBootstrapGenerationComparison::kConflict;
-        const auto compare_status =
-            compareUbBootstrapV2(peer, peer_, comparison);
-        if (!compare_status.ok()) {
-            return Status::InvalidArgument(
-                "Repeated RM bootstrap descriptor is structurally invalid: " +
-                compare_status.ToString() + LOC_MARK);
-        }
-        if (VLOG_IS_ON(1) &&
-            comparison != UbBootstrapGenerationComparison::kDuplicate) {
-            auto target_ids = [](const UbBootstrapDesc& desc) {
-                std::string out;
-                if (!desc.rm.has_value()) return out;
-                for (const auto& target : desc.rm->targets) {
-                    out += std::to_string(target.id);
-                    out += "/";
-                    out += std::to_string(target.uasid);
-                    out += "/";
-                    out += std::to_string(target.target_epoch);
-                    out += ",";
-                }
-                return out;
-            };
-            VLOG(1)
-                << "UB RM bootstrap diff: comparison="
-                << static_cast<int>(comparison)
-                << " candidate{endpoint_gen=" << peer.endpoint_generation
-                << ",segment_gen=" << peer.segment_generation
-                << ",node_inc=" << (peer.rm ? peer.rm->node_incarnation : 0)
-                << ",ctx_inc=" << (peer.rm ? peer.rm->context_incarnation : 0)
-                << ",topo_epoch=" << (peer.rm ? peer.rm->topology_epoch : 0)
-                << ",device="
-                << (peer.rm ? peer.rm->physical_device_identity : "")
-                << ",targets=" << target_ids(peer) << "}"
-                << " incumbent{endpoint_gen=" << peer_.endpoint_generation
-                << ",segment_gen=" << peer_.segment_generation
-                << ",node_inc=" << (peer_.rm ? peer_.rm->node_incarnation : 0)
-                << ",ctx_inc=" << (peer_.rm ? peer_.rm->context_incarnation : 0)
-                << ",topo_epoch=" << (peer_.rm ? peer_.rm->topology_epoch : 0)
-                << ",device="
-                << (peer_.rm ? peer_.rm->physical_device_identity : "")
-                << ",targets=" << target_ids(peer_) << "}";
-        }
-        switch (comparison) {
-            case UbBootstrapGenerationComparison::kDuplicate:
-                return Status::OK();
-            case UbBootstrapGenerationComparison::kStale:
-                return Status::InvalidArgument(
-                    "RM bootstrap generation is stale; the incumbent endpoint "
-                    "is preserved" LOC_MARK);
-            case UbBootstrapGenerationComparison::kConflict:
-                return Status::AlreadyExists(
-                    "RM bootstrap conflicts with the incumbent generation: "
-                    "the same incarnation published different "
-                    "content" LOC_MARK);
-            case UbBootstrapGenerationComparison::kNewer:
-            default:
-                return Status::AlreadyExists(
-                    "RM peer generation advanced; the endpoint must be "
-                    "re-created through a new incarnation" LOC_MARK);
-        }
-    }
-    if (current == State::kFailed) return lifecycle_status_;
-    if (current != State::kPrepared) {
-        return Status::InvalidArgument(
-            "UB endpoint must be prepared before bindRm" LOC_MARK);
-    }
-
-    state_.store(State::kBinding, std::memory_order_release);
-    if (!peer.reply_msg.empty()) {
-        return failLocked(Status::RpcServiceError(
-            std::string("Peer rejected UB bootstrap: ") + peer.reply_msg));
-    }
-    if (peer.protocol_version != 2 || !peer.rm.has_value()) {
-        return failLocked(
-            Status::InvalidArgument("RM bootstrap requires a v2 descriptor "
-                                    "with an RM payload" LOC_MARK));
-    }
-    auto valid_status = validateUbBootstrap(peer);
-    if (!valid_status.ok()) return failLocked(std::move(valid_status));
-    const UbRmBootstrapDesc& rm = *peer.rm;
-    if (rm.transport_mode != "RM" || rm.device_kind != "PHYSICAL") {
-        return failLocked(Status::InvalidArgument(
-            "RM bootstrap must declare transport_mode=RM and "
-            "device_kind=PHYSICAL" LOC_MARK));
-    }
-    // Identity gate: every peer-asserted identity field must match the
-    // trusted metadata the transport derived (registered segment name, the
-    // locally constructed peer NIC path, and the control-plane-anchored
-    // device fields). Mismatch fails closed; nothing is imported.
-    auto identity_status = validateUbBootstrapV2PeerIdentity(peer, expected);
-    if (!identity_status.ok()) {
-        return failLocked(Status::InvalidArgument(
-            "Peer RM bootstrap identity does not match trusted metadata: " +
-            identity_status.ToString() + LOC_MARK));
-    }
-    if (rm.targets.size() != publishedTargetCountLocked()) {
-        return failLocked(
-            Status::InvalidArgument("Peer RM target count does not match "
-                                    "local endpoint" LOC_MARK));
-    }
-    for (const auto& target : rm.targets) {
-        if (target.eid != peer.local_eid || target.id == 0 ||
-            target.target_epoch != peer.endpoint_generation ||
-            target.profile.trans_mode != kUrmaTransportModeRm ||
-            target.profile.target_type != kUrmaTargetTypeJetty ||
-            target.profile.tp_type != kUrmaTpTypeCtp) {
-            return failLocked(Status::InvalidArgument(
-                "Peer RM target descriptor violates the RM/CTP profile "
-                "contract" LOC_MARK));
-        }
-    }
-
-    // Import every peer target through the Context registry. A target is a
-    // node-wide resource shared by every endpoint/probe on this Context, so the
-    // registry deduplicates it and reference-counts this incarnation; the
-    // native import is released only when the last reference goes away. A
-    // failed import rolls the registry back to its previous state, and any
-    // partially allocated native handle is adopted and quarantined there (same
-    // provider contract as createJetty in prepare()).
-    if (auto imports = context_ ? context_->importedTargetRegistry() : nullptr) {
-        // v3 shared import owner (C04): one entry per ImportedTargetKey,
-        // referenced by every endpoint of this Context.
-        std::vector<UbImportedTargetRef> references;
-        references.reserve(rm.targets.size());
-        const auto& local_device = context_->deviceInfo();
-        for (const auto& target : rm.targets) {
-            UbImportedTargetKey key;
-            key.context.device_identity = makePhysicalDeviceIdentity(
-                local_device.native_device_path, local_device.eid);
-            key.context.eid = local_device.eid;
-            key.context.context_incarnation = context_->incarnation();
-            key.peer.node_incarnation = rm.node_incarnation;
-            key.peer.port_id = peer.local_nic_path;
-            key.peer.target_epoch = target.target_epoch;
-            key.peer.profile = target.profile;
-            key.eid = target.eid;
-            key.uasid = target.uasid;
-            key.id = target.id;
-            std::ostringstream descriptor;
-            descriptor << target.target_identity << '|' << target.target_epoch
-                       << '|' << target.eid << '|' << target.uasid << '|'
-                       << target.id;
-            UbImportedTargetRef reference;
-            UbTargetAcquireDisposition disposition{};
-            auto status = imports->acquire(key, descriptor.str(),
-                                           UbTargetReferenceRole::kEndpoint,
-                                           reference, disposition);
-            if (!status.ok()) return failLocked(std::move(status));
-            if (disposition == UbTargetAcquireDisposition::kCapacity ||
-                disposition == UbTargetAcquireDisposition::kDeferred) {
-                return failLocked(Status::TooManyRequests(
-                    "UB peer import is not ready; retry later" LOC_MARK));
-            }
-            if (disposition != UbTargetAcquireDisposition::kReady ||
-                !reference.valid()) {
-                return failLocked(Status::InvalidArgument(
-                    "UB peer import was rejected for this epoch" LOC_MARK));
-            }
-            references.push_back(std::move(reference));
-        }
-        imported_target_registry_ = std::move(imports);
-        imported_target_refs_ = std::move(references);
-        imported_targets_.clear();
-    } else {
-        auto registry = context_ ? context_->targetRegistry() : nullptr;
-        if (!registry) {
-            return failLocked(Status::InternalError(
-                "UB endpoint has no Context target registry" LOC_MARK));
-        }
-        const std::string peer_scope =
-            peer.segment_name + "|" + rm.physical_device_identity;
-        std::vector<RemoteTargetPtr> imported;
-        const Status import_status =
-            registry->importAll(peer_scope, rm.targets, imported);
-        if (!import_status.ok()) {
-            return failLocked(import_status);
-        }
-        imported_targets_ = std::move(imported);
-    }
-
-    // Compare-and-commit: the incumbent state is only replaced after every
-    // validation and import succeeded.
-    peer_ = peer;
-    bound_descriptor_hash_ = descriptorHash(peer_);
-    peer_generation_.store(peer.endpoint_generation, std::memory_order_release);
-    lifecycle_status_ = Status::OK();
-    state_.store(State::kReady, std::memory_order_release);
-    return Status::OK();
-}
-
 Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
                                      const std::string& local_nic_path,
                                      const std::string& peer_nic_path,
                                      uint64_t segment_generation,
                                      UbBootstrapDesc& output) const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (rmMode()) {
-        return Status::InvalidArgument(
-            "RM Legacy endpoints must use makeBootstrapDescV2" LOC_MARK);
-    }
     const State current = state_.load(std::memory_order_relaxed);
     if (current != State::kPrepared && current != State::kReady) {
         return Status::InvalidArgument(
@@ -701,7 +370,7 @@ Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
     }
 
     output = UbBootstrapDesc{};
-    output.protocol_version = 1;
+    output.protocol_version = UbBootstrapDesc::kProtocolVersion;
     output.segment_name = segment_name;
     output.local_nic_path = local_nic_path.empty()
                                 ? context_->deviceInfo().native_device_path
@@ -714,6 +383,8 @@ Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
     output.local_eid = context_->deviceInfo().eid;
     output.jetty_ids.reserve(jetties_.size());
     output.jetty_uasids.reserve(jetties_.size());
+    output.jetty_contexts.reserve(jetties_.size());
+    output.trans_mode = transportModeName(context_->transportMode());
     for (const auto& jetty : jetties_) {
         if (!jetty || !jetty->valid() || jetty->id() == 0) {
             return Status::InternalError(
@@ -721,98 +392,22 @@ Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
         }
         output.jetty_ids.push_back(jetty->id());
         output.jetty_uasids.push_back(jetty->uasid());
-    }
-    output.endpoint_generation = generation_;
-    output.segment_generation = segment_generation;
-    // Review M9/B3: the capability list is assigned exactly once, and the
-    // transport mode is part of it. A separate push_back() before this
-    // assignment was overwritten, so peers never saw the mode and an RM
-    // endpoint rejected every peer while the peer rejected it back.
-    output.capabilities = {"read", "write", "endpoint_generation"};
-    output.capabilities.push_back(rmMode() ? kUbCapabilityRmTransport
-                                           : kUbCapabilityRcTransport);
-    return Status::OK();
-}
-
-Status UbEndpoint::makeBootstrapDescV2(const std::string& segment_name,
-                                       const std::string& local_nic_path,
-                                       const std::string& peer_nic_path,
-                                       uint64_t segment_generation,
-                                       uint64_t node_incarnation,
-                                       uint64_t topology_epoch,
-                                       UbBootstrapDesc& output) const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!rmMode()) {
-        return Status::InvalidArgument(
-            "RC legacy endpoints must use makeBootstrapDesc" LOC_MARK);
-    }
-    const State current = state_.load(std::memory_order_relaxed);
-    if (current != State::kPrepared && current != State::kReady) {
-        return Status::InvalidArgument(
-            "UB endpoint must be prepared before bootstrap" LOC_MARK);
-    }
-    if (current == State::kReady && !descriptorMatchesBoundLocked()) {
-        LOG_EVERY_N(WARNING, 100)
-            << "UB endpoint descriptor drifted without a generation bump:"
-            << " local_nic=" << context_->topologyId()
-            << " endpoint_gen=" << generation_;
-    }
-
-    const auto& device = context_->deviceInfo();
-    if (device.kind != DeviceKind::PHYSICAL) {
-        return Status::InvalidArgument(
-            "RM bootstrap may only be produced by a trusted physical "
-            "device" LOC_MARK);
-    }
-    const std::string local_identity =
-        makePhysicalDeviceIdentity(device.native_device_path, device.eid);
-
-    output = UbBootstrapDesc{};
-    output.protocol_version = 2;
-    output.segment_name = segment_name;
-    output.local_nic_path =
-        local_nic_path.empty() ? device.native_device_path : local_nic_path;
-    output.peer_nic_path =
-        peer_nic_path.empty() ? key_.peer_nic_path : peer_nic_path;
-    output.local_device_name = device.native_device_name;
-    output.local_device_id = context_->topologyId();
-    output.local_eid_index = static_cast<int>(device.eid_index);
-    output.local_eid = device.eid;
-    output.endpoint_generation = generation_;
-    output.segment_generation = segment_generation;
-
-    UbRmBootstrapDesc rm;
-    rm.transport_mode = "RM";
-    rm.device_kind = "PHYSICAL";
-    rm.physical_device_identity = local_identity;
-    rm.node_incarnation = node_incarnation;
-    rm.context_incarnation = context_->incarnation();
-    rm.topology_epoch = topology_epoch;
-    rm.transport_modes = device.capabilities.transport_modes;
-    rm.provider_capabilities = {"read", "write", "rm"};
-    const size_t target_count = publishedTargetCountLocked();
-    rm.targets.reserve(target_count);
-    for (size_t index = 0; index < target_count; ++index) {
-        const JettyPtr& jetty =
-            local_target_ref_.valid() ? local_target_ref_.jetty()
-                                      : jetties_[index];
-        if (!jetty || !jetty->valid() || jetty->id() == 0) {
+        std::string jetty_context;
+        auto status = adapter_->exportJettyContext(jetty, jetty_context);
+        if (!status.ok()) return status;
+        if (jetty_context.empty()) {
             return Status::InternalError(
-                "UB endpoint contains an invalid Jetty" LOC_MARK);
+                "URMA adapter returned an empty rjetty context" LOC_MARK);
         }
-        UbRmTargetDescriptor target;
-        target.target_identity =
-            local_identity + "#jetty#" + std::to_string(jetty->id());
-        target.eid = device.eid;
-        target.uasid = jetty->uasid();
-        target.id = jetty->id();
-        target.target_epoch = generation_;
-        target.profile.trans_mode = jetty_options_.trans_mode;
-        target.profile.target_type = kUrmaTargetTypeJetty;
-        target.profile.tp_type = kUrmaTpTypeCtp;
-        rm.targets.push_back(std::move(target));
+        output.jetty_contexts.push_back(std::move(jetty_context));
+        if (key_.remote_segment_id == LOCAL_SEGMENT_ID) {
+            auto paths = jetty->boundRmPaths();
+            if (!paths.empty()) output.rm_paths.push_back(std::move(paths));
+        }
     }
-    output.rm = std::move(rm);
+    output.endpoint_generation = generation_;
+    output.segment_generation = segment_generation;
+    output.capabilities = {"read", "write", "endpoint_generation"};
     return Status::OK();
 }
 
@@ -869,29 +464,11 @@ Status UbEndpoint::finishRetireLocked() {
         retire_status_ = delete_status;
         return delete_status;
     }
-    // Imported RM targets are unimported only after every Jetty that could
-    // reference them has been deleted; a failed unimport keeps the handle
-    // owned and leaves the incarnation short of kDestroyed.
-    auto unimport_status = unimportTargetsLocked(/*retry_retained=*/true);
-    if (!unimport_status.ok()) {
-        retire_status_ = unimport_status;
-        return unimport_status;
-    }
-    if (!imported_targets_.empty()) {
-        retire_status_ = Status::InternalError(
-            "UB endpoint retains RM targets whose unimport failed" LOC_MARK);
-        return retire_status_;
-    }
     retire_status_ = Status::OK();
     peer_ = UbBootstrapDesc{};
     peer_generation_.store(0, std::memory_order_release);
     state_.store(State::kDestroyed, std::memory_order_release);
     return retire_status_;
-}
-
-bool UbEndpoint::descriptorMatchesBoundLocked() const {
-    return peer_.rm.has_value() &&
-           bound_descriptor_hash_ == descriptorHash(peer_);
 }
 
 Status UbEndpoint::retire() {
@@ -980,7 +557,7 @@ bool UbEndpoint::reusable() const noexcept {
 
 size_t UbEndpoint::jettyCount() const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return publishedTargetCountLocked();
+    return jetties_.size();
 }
 
 JettyPtr UbEndpoint::jetty(size_t index) const {
@@ -998,45 +575,6 @@ size_t UbEndpoint::jfcIndex(size_t jetty_index) const {
 std::vector<JettyPtr> UbEndpoint::jetties() const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     return jetties_;
-}
-
-RemoteTargetPtr UbEndpoint::rmTarget(size_t jetty_index) const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!imported_target_refs_.empty()) {
-        return imported_target_refs_[jetty_index % imported_target_refs_.size()]
-            .target();
-    }
-    if (imported_targets_.empty()) return nullptr;
-    return imported_targets_[jetty_index % imported_targets_.size()];
-}
-
-size_t UbEndpoint::importedTargetCount() const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!imported_target_refs_.empty()) return imported_target_refs_.size();
-    return imported_targets_.size();
-}
-
-bool UbEndpoint::pooledImportedTarget(size_t slot, UbImportedTargetKey& key,
-                                      std::string& descriptor) const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (imported_target_refs_.empty()) return false;
-    const auto& reference =
-        imported_target_refs_[slot % imported_target_refs_.size()];
-    if (!reference.valid()) return false;
-    key = reference.key();
-    // Content fingerprint of the native target. It must be stable across
-    // republication of the same epoch, so it is derived from the key fields
-    // only (the payload bytes are not retained after import).
-    descriptor = std::to_string(key.peer.target_epoch) + '|' + key.eid + '|' +
-                 std::to_string(key.uasid) + '|' + std::to_string(key.id);
-    return true;
-}
-
-uint64_t UbEndpoint::peerTopologyEpoch() const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (peer_.rm.has_value()) return peer_.rm->topology_epoch;
-    if (peer_.pooled.has_value()) return peer_.pooled->topology_epoch;
-    return 0;
 }
 
 Status UbEndpoint::lifecycleStatus() const {

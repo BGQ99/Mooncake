@@ -10,6 +10,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <poll.h>
 #include <sys/socket.h>
 #endif
 
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <ostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -36,6 +38,27 @@ using SocketHandle = SOCKET;
 using SocketHandle = int;
 #endif
 
+// Poll the socket for readability up to `timeout_ms`. Returns true when data
+// is available (or an error/EOF), false on timeout. Lets keep-alive readers
+// observe shutdown without relying on SO_RCVTIMEO, which asio sync reads
+// retry through on EAGAIN indefinitely.
+bool PollReadable(SocketHandle socket, int timeout_ms) {
+#ifdef _WIN32
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(socket, &fds);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    const int rc = ::select(0, &fds, nullptr, nullptr, &tv);
+    return rc > 0;
+#else
+    pollfd pfd{};
+    pfd.fd = socket;
+    pfd.events = POLLIN;
+    const int rc = ::poll(&pfd, 1, timeout_ms);
+    return rc > 0;
+#endif
+}
+
 void SetSocketTimeout(SocketHandle socket, int option, int seconds) {
 #ifdef _WIN32
     // Winsock SO_SNDTIMEO/SO_RCVTIMEO take a DWORD in milliseconds, not a
@@ -49,6 +72,72 @@ void SetSocketTimeout(SocketHandle socket, int option, int seconds) {
     timeval timeout{seconds, 0};
     setsockopt(socket, SOL_SOCKET, option, &timeout, sizeof(timeout));
 #endif
+}
+
+// Read into `buffer` until `delim` is present, bounded by `timeout_s`.
+// PollReadable only proves that *some* bytes arrived: a peer that sends a
+// partial header and then stalls would otherwise park in a synchronous
+// read_until() forever.
+bool ReadUntilDeadline(asio::ip::tcp::socket &socket, asio::streambuf &buffer,
+                       const char *delim, int timeout_s) {
+    constexpr size_t kMaxBuffered = 64 * 1024;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+    for (;;) {
+        const auto data = buffer.data();
+        const std::string have(asio::buffers_begin(data),
+                               asio::buffers_end(data));
+        if (have.find(delim) != std::string::npos) return true;
+        if (have.size() > kMaxBuffered) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remaining_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        if (!PollReadable(socket.native_handle(), std::min(remaining_ms, 200)))
+            continue;
+        asio::error_code ec;
+        const size_t n = socket.read_some(buffer.prepare(4096), ec);
+        buffer.commit(n);
+        if (ec || n == 0) return false;
+    }
+}
+
+// Read exactly `length` body bytes, bounded by `timeout_s`. Consumes whatever
+// the header read already buffered, then keeps polling so a stalled peer
+// cannot block shutdown.
+bool ReadBodyDeadline(asio::ip::tcp::socket &socket, asio::streambuf &buffer,
+                      size_t length, int timeout_s, std::string *body) {
+    body->assign(length, '\0');
+    if (length == 0) return true;
+    size_t copied = 0;
+    {
+        std::istream input(&buffer);
+        while (copied < length && buffer.size() > 0) {
+            input.read(body->data() + copied,
+                       static_cast<std::streamsize>(length - copied));
+            const auto read = static_cast<size_t>(input.gcount());
+            if (read == 0) break;
+            copied += read;
+        }
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+    while (copied < length) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto remaining_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        if (!PollReadable(socket.native_handle(), std::min(remaining_ms, 200)))
+            continue;
+        asio::error_code ec;
+        const size_t n = socket.read_some(
+            asio::buffer(body->data() + copied, length - copied), ec);
+        if (ec || n == 0) return false;
+        copied += n;
+    }
+    return true;
 }
 
 struct Endpoint {
@@ -176,12 +265,23 @@ void HttpServer::Stop() {
     }
     io_.stop();
     if (accept_thread_.joinable()) accept_thread_.join();
+    std::vector<ConnectionEntry> parked;
     {
         std::lock_guard<std::mutex> lock(connections_mutex_);
-        for (auto &connection : connections_) {
-            if (connection.thread.joinable()) connection.thread.join();
+        parked = std::move(connections_);
+    }
+    // Forcibly interrupt blocking keep-alive reads so join() below is bounded.
+    // A plain join would block forever on connection threads parked in
+    // read_until (SO_RCVTIMEO does not wake asio sync reads).
+    for (auto &connection : parked) {
+        if (connection.socket) {
+            asio::error_code ec;
+            connection.socket->shutdown(
+                asio::ip::tcp::socket::shutdown_both, ec);
         }
-        connections_.clear();
+    }
+    for (auto &connection : parked) {
+        if (connection.thread.joinable()) connection.thread.join();
     }
 }
 
@@ -228,7 +328,7 @@ void HttpServer::AcceptLoop() {
                      HandleConnection(socket);
                      done->store(true, std::memory_order_release);
                  }),
-                 done});
+                 done, socket});
         }
     }
 }
@@ -239,6 +339,14 @@ void HttpServer::HandleConnection(
         asio::streambuf buffer;
         for (;;) {
             if (!running_.load(std::memory_order_acquire)) break;
+            // Do not park indefinitely in read_until on an idle keep-alive
+            // connection: poll for up to 500ms, then re-check running_. A
+            // Stop() in progress is observed within one poll interval without
+            // relying on SO_RCVTIMEO.
+            if (!PollReadable(socket->native_handle(), 500)) {
+                if (!running_.load(std::memory_order_acquire)) break;
+                continue;
+            }
             asio::error_code read_error;
             asio::read_until(*socket, buffer, "\r\n\r\n", read_error);
             if (read_error) break;
@@ -447,6 +555,14 @@ NotifyHttpClient::NotifyHttpClient(int timeout_seconds)
 
 NotifyHttpClient::~NotifyHttpClient() = default;
 
+void NotifyHttpClient::CloseIdle() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    for (auto &[peer, connections] : impl_->idle) {
+        for (auto &conn : connections) impl_->Close(conn.get());
+    }
+    impl_->idle.clear();
+}
+
 uint64_t NotifyHttpClient::Created() const {
     return impl_->created.load(std::memory_order_relaxed);
 }
@@ -484,8 +600,15 @@ bool NotifyHttpClient::Send(const std::string &peer,
         asio::write(conn->socket, asio::buffer(request.str()));
 
         stage = "read-headers";
+        // A peer that is itself wedged in shutdown may accept the request but
+        // never answer, or answer with a partial header then stall. Bound the
+        // whole header read (not just the first byte) so
+        // NotifySender::Stop()/Drain() cannot hang on an in-flight send.
         asio::streambuf response;
-        asio::read_until(conn->socket, response, "\r\n\r\n");
+        if (!ReadUntilDeadline(conn->socket, response, "\r\n\r\n",
+                               impl_->timeout_s)) {
+            throw std::runtime_error("response header timeout");
+        }
         std::istream input(&response);
         std::string status_line;
         std::getline(input, status_line);
@@ -515,7 +638,14 @@ bool NotifyHttpClient::Send(const std::string &peer,
         std::string response_body;
         if (content_length > 0) {
             stage = "read-body";
-            ReadBody(conn->socket, response, content_length, &response_body);
+            constexpr size_t kMaxResponseBody = 16 * 1024 * 1024;
+            if (content_length > kMaxResponseBody) {
+                throw std::runtime_error("response body too large");
+            }
+            if (!ReadBodyDeadline(conn->socket, response, content_length,
+                                  impl_->timeout_s, &response_body)) {
+                throw std::runtime_error("response body timeout");
+            }
         }
         if (status == 200) {
             ok = true;

@@ -4,8 +4,7 @@ add_executable(store_diagnostics_test store_diagnostics_test.cpp)
 target_include_directories(store_diagnostics_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest
-                                                     gtest_main pthread
-                                                     SpDiag::spdiag_lib)
+                                                     gtest_main pthread)
 add_test(NAME store_diagnostics_test COMMAND store_diagnostics_test)
 set_tests_properties(
   store_diagnostics_test
@@ -131,6 +130,7 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(breakdown_format_test breakdown_format_test.cpp)
 add_store_test(vsegment_test vsegment_test.cpp)
 add_store_test(vsegment_pure_helpers_test vsegment_pure_helpers_test.cpp)
 add_store_test(vsegment_reconcile_pending_test

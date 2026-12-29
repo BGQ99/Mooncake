@@ -2328,9 +2328,10 @@ Status TransferEngineImpl::prepareSubmit(
     // (it requires merged.request_list to have shrunk).
     const bool can_merge = merge_requests_ && request_list.size() > 1;
     auto merge_boundaries =
-        can_merge ? resolveRequestBoundaries(metadata_.get(), request_list,
-                                             hp_tcp_transport_config_)
-                  : std::vector<RequestBoundaryInfo>{};
+        can_merge
+            ? resolveRequestBoundaries(metadata_.get(), request_list,
+                                       hp_tcp_transport_config_)
+            : std::vector<RequestBoundaryInfo>{};
     auto merged = mergeRequests(request_list, merge_boundaries, can_merge);
 
     // Limit only oversized merges that would use standard TCP. In
@@ -3073,9 +3074,10 @@ Status TransferEngineImpl::submitTransfer(
     // clock reads. Output goes through MC_LOG_SAMPLED, which re-checks the
     // same gate per trace id before formatting anything.
     const bool submit_trace = submitTraceClocksEnabled();
-    const auto submit_start = submit_trace
-                                  ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+    const auto submit_start =
+        submit_trace
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
     Batch* batch = nullptr;
     CHECK_STATUS(retainBatch(batch_id, batch));
     BatchRef batch_ref(*this, batch);
@@ -3087,14 +3089,18 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
-        lock_acquired = submit_trace ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+        lock_acquired =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
                                    require_post_submit_cancellation));
-        prepare_done = submit_trace ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
+        prepare_done =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
 
         if (shouldQueueSubmit(prepared, owner_kind)) {
             queued_submit = true;
@@ -3116,8 +3122,10 @@ Status TransferEngineImpl::submitTransfer(
             addSubmitHook(batch_ref.get(), start_task_id, request_list,
                           *notifi);
         }
-        commit_done = submit_trace ? std::chrono::steady_clock::now()
-                                   : std::chrono::steady_clock::time_point{};
+        commit_done =
+            submit_trace
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
     }
     if (submit_trace) {
         // Past the progress lock: formatting the line must not extend the
@@ -3125,15 +3133,16 @@ Status TransferEngineImpl::submitTransfer(
         uint64_t total_bytes = 0;
         for (const auto& request : request_list) total_bytes += request.length;
         const auto elapsed_us = [](const auto& from, const auto& to) {
-            return std::chrono::duration_cast<std::chrono::microseconds>(to -
-                                                                         from)
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       to - from)
                 .count();
         };
         MC_LOG_SAMPLED(INFO)
             << "tent_submit_stage batch=" << batch_id
-            << " requests=" << request_list.size() << " bytes=" << total_bytes
-            << " queued=" << queued_submit
-            << " lock_wait_us=" << elapsed_us(submit_start, lock_acquired)
+            << " requests=" << request_list.size()
+            << " bytes=" << total_bytes << " queued=" << queued_submit
+            << " lock_wait_us="
+            << elapsed_us(submit_start, lock_acquired)
             << " prepare_us=" << elapsed_us(lock_acquired, prepare_done)
             << " commit_us=" << elapsed_us(prepare_done, commit_done)
             << " total_us=" << elapsed_us(submit_start, commit_done);
@@ -3764,6 +3773,51 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
             batch->task_list[public_task_id].public_length;
         CHECK_STATUS(maybeFireSubmitHooks(batch));
     }
+    return Status::OK();
+}
+
+namespace {
+inline uint64_t steadyTimePointNs(std::chrono::steady_clock::time_point tp) {
+    if (tp == std::chrono::steady_clock::time_point{}) return 0;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            tp.time_since_epoch())
+            .count());
+}
+}  // namespace
+
+Status TransferEngineImpl::getTaskTiming(BatchID batch_id, size_t task_id,
+                                         TentTaskTiming& timing) {
+    if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
+    std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+    if (!isBatchAlive(batch_id))
+        return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+    Batch* batch = (Batch*)(batch_id);
+    if (task_id >= batch->task_list.size())
+        return Status::InvalidArgument("Invalid task ID" LOC_MARK);
+    // Requests may be merged/derived; attribute timing to the physical owner.
+    size_t owner_id = task_id;
+    const auto& public_task = batch->task_list[task_id];
+    if (public_task.derived) {
+        if (public_task.physical_owner_task_id >= batch->task_list.size())
+            return Status::InvalidArgument(
+                "derived task has no owner" LOC_MARK);
+        owner_id = public_task.physical_owner_task_id;
+    }
+    const auto& task = batch->task_list[owner_id];
+    if (task.type == UNSPEC || task.sub_task_id < 0)
+        return Status::InvalidArgument("Task has no transport" LOC_MARK);
+    auto& transport = transport_list_[task.type];
+    auto& sub_batch = batch->sub_batch[task.type];
+    if (!transport || !sub_batch)
+        return Status::InvalidArgument("Transport not available" LOC_MARK);
+    TentTaskTiming slice_timing;
+    CHECK_STATUS(
+        transport->getTaskTiming(sub_batch, task.sub_task_id, slice_timing));
+    slice_timing.start_ns = steadyTimePointNs(task.start_time);
+    slice_timing.dispatch_ns = steadyTimePointNs(task.dispatch_time);
+    slice_timing.first_post_ns = steadyTimePointNs(task.post_time);
+    timing = std::move(slice_timing);
     return Status::OK();
 }
 

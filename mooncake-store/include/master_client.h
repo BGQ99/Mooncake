@@ -144,7 +144,7 @@ class MasterClient {
    public:
     MasterClient(const UUID& client_id, MasterClientMetric* metrics = nullptr,
                  std::string tenant_id = "default")
-        : client_accessor_(GetStoreRpcClientIoContextPool(), 
+        : client_accessor_(GetStoreRpcClientIoContextPool(),
                            detail::MakeMasterRpcClientPoolConfig()),
           ha_control_client_accessor_(
               GetStoreRpcClientIoContextPool(),
@@ -1190,7 +1190,8 @@ class MasterClient {
      * 中的下标）；返回组内是否全部成功（仅用于打点）。
      */
     template <typename ResultType, typename SendGroupFn>
-    void RetryBatchOnStaleRoute(
+    // Returns whether a route refresh or retry was attempted.
+    bool RetryBatchOnStaleRoute(
         const std::string& tenant_id, const std::vector<std::string>& keys,
         std::vector<tl::expected<ResultType, ErrorCode>>& results,
         SendGroupFn send_group);

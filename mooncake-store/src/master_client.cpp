@@ -1,4 +1,3 @@
-#include "transfer_spdiag.h"
 #include "master_client.h"
 
 #include <async_simple/coro/FutureAwaiter.h>
@@ -26,6 +25,7 @@
 
 #include "mooncake_logging.h"
 #include "mutex.h"
+#include "request_timing.h"
 #include "rpc_service.h"
 #include "store_diagnostics.h"
 #include "types.h"
@@ -38,13 +38,11 @@
 #include "master_metric_manager.h"
 #include "version.h"
 
-#include "spdiag_program_name.h"
-
 #define SPDIAG_PERF_DEF_FILE "mooncake_perf_points.def"
-#define SPDIAG_PROGRAM_NAME mooncake::SpDiagProgramName("mooncake_store")
+#define SPDIAG_PROGRAM_NAME "mooncake_store"
 
 #include <optional>
-#include "mooncake_spdiag.h"
+#include "spdiag/auto_perf.h"
 
 #if defined(MOONCAKE_RPC_SUBMIT_DIAG_BUILD) && \
     !defined(MOONCAKE_RPC_SUBMIT_TRACE_VERSION)
@@ -654,8 +652,6 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
-    mooncake::transfer_diag::Scope point_SD_RPC_POOL_CALL(
-        PerfKey::SD_RPC_POOL_CALL);
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -668,26 +664,18 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     auto start_time = std::chrono::steady_clock::now();
     return async_simple::coro::syncAwait(
         [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
-            SpDiag::PerfPoint pool_send(PerfKey::SD_RPC_ACQUIRE_SEND,
-                                        SpDiag::PerfLevel::MODULE);
-            pool_send.Start();
             auto ret = co_await client_pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
                 });
-            pool_send.End(ret.has_value() ? 0 : -1);
             if (!ret.has_value()) {
                 LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
                                     ErrorCode::RPC_FAIL, "client unavailable");
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
-            SpDiag::PerfPoint response_wait(PerfKey::SD_RPC_RESPONSE_WAIT,
-                                            SpDiag::PerfLevel::MODULE);
-            response_wait.Start();
             auto result = co_await std::move(ret.value());
-            response_wait.End(result ? 0 : -1);
             if (!result) {
                 const auto error = result.error().code == coro_rpc::errc::timed_out
                                        ? ErrorCode::RPC_TIMEOUT
@@ -704,10 +692,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return [&]() {
-                mooncake::transfer_diag::Scope decode(PerfKey::SD_RPC_DECODE);
-                return result->result();
-            }();
+            co_return result->result();
         }());
 }
 
@@ -715,10 +700,7 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_pool(
     RpcClientPool& client_accessor, Args&&... args) {
     return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
-        [&]() {
-            mooncake::transfer_diag::Scope lookup(PerfKey::SD_RPC_POOL_LOOKUP);
-            return client_accessor.GetClientPool();
-        }(), std::forward<Args>(args)...);
+        client_accessor.GetClientPool(), std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
@@ -755,11 +737,9 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
     const auto total_start = breakdown_log
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
-    auto pool = [&] {
-        mooncake::transfer_diag::Scope lookup(PerfKey::SD_RPC_POOL_LOOKUP);
-        return address.empty() ? client_accessor_.GetClientPool()
-                               : targeted_accessor_.GetOrCreateClientPool(address);
-    }();
+    auto pool = address.empty()
+                    ? client_accessor_.GetClientPool()
+                    : targeted_accessor_.GetOrCreateClientPool(address);
     if (!pool) {
         return std::vector<tl::expected<ResultType, ErrorCode>>(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
@@ -903,9 +883,9 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
-    const RoutedTarget& initial, RoutedCallTiming* timing, const std::string& tenant_id,
-    const std::string& key, uint32_t rpc_stat_key, Args... args) {
-    mooncake::transfer_diag::Scope point_SD_RPC_ROUTED(PerfKey::SD_RPC_ROUTED);
+    const RoutedTarget& initial, RoutedCallTiming* timing,
+    const std::string& tenant_id, const std::string& key, uint32_t rpc_stat_key,
+    Args... args) {
     const auto t_routed_start = timing
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -1050,7 +1030,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
 }
 
 template <typename ResultType, typename SendGroupFn>
-void MasterClient::RetryBatchOnStaleRoute(
+bool MasterClient::RetryBatchOnStaleRoute(
     const std::string& tenant_id, const std::vector<std::string>& keys,
     std::vector<tl::expected<ResultType, ErrorCode>>& results,
     SendGroupFn send_group) {
@@ -1066,7 +1046,7 @@ void MasterClient::RetryBatchOnStaleRoute(
     // Missing owners use PARTITION_NOT_OWNED. Generic service
     // unavailability is insufficient evidence to repeat a write.
     if (keys.size() != results.size()) {
-        return;  // 规模不匹配属调用方缺陷：保持首轮结果，不重试
+        return false;
     }
     std::vector<std::string> failed_keys;
     std::vector<size_t> orig_indices;
@@ -1086,7 +1066,7 @@ void MasterClient::RetryBatchOnStaleRoute(
         }
     }
     if (failed_keys.empty()) {
-        return;
+        return false;
     }
 
     // 迁移窗口轻量退避（仅含 MIGRATING 时）：给 slot import/OpLog replay
@@ -1124,9 +1104,9 @@ void MasterClient::RetryBatchOnStaleRoute(
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_retry.Start();
     if (RefreshSubmasterRouting(RouteRevision()) != ErrorCode::OK) {
-        // 刷新失败（etcd 瞬态）：保持首轮错误；后台 5s 路由刷新线程兜底。
+        // Keep the original errors while the route watch recovers.
         pt_retry.End(-1);
-        return;
+        return true;
     }
     auto groups = GroupKeysBySubmaster(failed_keys, tenant_id);
     bool all_ok = true;
@@ -1149,6 +1129,7 @@ void MasterClient::RetryBatchOnStaleRoute(
         }
     }
     pt_retry.End(all_ok ? 0 : -1);
+    return true;
 }
 
 MasterClient::~MasterClient() {
@@ -1210,7 +1191,7 @@ WeightRpcResult<void> MasterClient::ReleaseWeightRevisionLease(
 }
 
 void MasterClient::WarmupRpcPool() {
-    auto pool = [&]() { mooncake::transfer_diag::Scope lookup(PerfKey::SD_RPC_POOL_LOOKUP); return client_accessor_.GetClientPool(); }();
+    auto pool = client_accessor_.GetClientPool();
     if (!pool) {
         return;
     }
@@ -1901,7 +1882,6 @@ MasterClient::GetReplicaListByRegex(const std::string& str) {
 
 tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     const std::string& object_key) {
-    mooncake::transfer_diag::Scope perf_scope_SD_RPC_GET(PerfKey::SD_RPC_GET);
     return GetReplicaList(object_key, tenant_id_.value());
 }
 
@@ -1977,8 +1957,10 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     const bool breakdown_log = mooncake::logging::ShouldSampleHiFreqLog(
                                    mooncake::logging::CurrentTraceId()) &&
                                mooncake::logging::ShouldLog(google::INFO);
-    const auto t0 = breakdown_log ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+    // Timing capture is unconditional: the breakdown[get_buffer] main line is
+    // emitted on failures regardless of the sampling roll, so its query
+    // sub-fields must be populated in every case. Only log emission is sampled.
+    const auto t0 = std::chrono::steady_clock::now();
     // SpDiag 统计：Query 三段下钻（与 query_rpc_breakdown trace 字段同区
     // 间）——RouteSwitch（路由解析/切换）、RpcCall（InvokeRoutedWithSlotRetry
     // 内首段 RPC，见其 rpc_stat_key 参数）、RpcTotal（路由+RPC 全程）。统
@@ -1994,17 +1976,15 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
         SpDiag::PerfPoint pt_switch(PerfKey::QUERY_ROUTE_SWITCH,
                                     SpDiag::PerfLevel::MODULE);
         pt_switch.Start();
-        const auto t_switch = breakdown_log
-                                  ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point{};
+        const auto t_switch = std::chrono::steady_clock::now();
         target = ResolveRoutedTarget(tenant_id, object_key);
-        if (breakdown_log)
-            switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t_switch)
-                            .count();
+        switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_switch)
+                        .count();
         pt_switch.End(target ? 0 : -1);
     }
     if (!target) {
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", target.error());
         pt_total.End(-1);
         return tl::make_unexpected(target.error());
@@ -2014,10 +1994,16 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::GetReplicaList,
                                   GetReplicaListResponse>(
-            *target, breakdown_log ? &timing : nullptr, tenant_id, object_key,
+            *target, &timing, tenant_id, object_key,
             /*rpc_stat_key=*/static_cast<uint32_t>(PerfKey::QUERY_RPC_CALL),
             object_key, tenant_id, trace_id, client_id_);
     timer.LogResponseExpected(result);
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us +
+                                   timing.rpc_retry_us + timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
 
     if (breakdown_log && result) {
         const char* status = "ok";
@@ -2059,11 +2045,18 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     // Single-master mode (routing not loaded): use the original batch path.
     if (partition_router_.Size() == 0) {
         const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto result =
             invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
                              GetReplicaListResponse>(object_keys.size(),
                                                      object_keys, tenant_id,
                                                      trace_id, client_id_);
+        AccumulateQueryTiming(
+            g_request_timing, 0,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_rpc)
+                .count(),
+            0, 0);
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
@@ -2072,8 +2065,18 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
         object_keys.size(),
         tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
+    auto us_since = [](auto begin) -> int64_t {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - begin)
+            .count();
+    };
+    int64_t route_us = 0;
+    int64_t rpc_us = 0;
+
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+    const auto t_group = std::chrono::steady_clock::now();
     auto groups = GroupKeysBySubmaster(object_keys, tenant_id);
+    route_us += us_since(t_group);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
             continue;
@@ -2085,9 +2088,13 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             group_keys.push_back(object_keys[idx]);
         }
 
+        const auto t_rpc = std::chrono::steady_clock::now();
         auto group_result =
             invoke_batch_rpc_at<&WrappedMasterService::BatchGetReplicaList,
-                             GetReplicaListResponse>(submaster, group_keys.size(), group_keys, tenant_id, trace_id, client_id_);
+                                GetReplicaListResponse>(
+                submaster, group_keys.size(), group_keys, tenant_id, trace_id,
+                client_id_);
+        rpc_us += us_since(t_rpc);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -2095,7 +2102,8 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
-    RetryBatchOnStaleRoute<GetReplicaListResponse>(
+    const auto t_retry = std::chrono::steady_clock::now();
+    const bool retried = RetryBatchOnStaleRoute<GetReplicaListResponse>(
         tenant_id, object_keys, results,
         [this, &results, tenant_id, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
@@ -2117,6 +2125,8 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             }
             return all_ok;
         });
+    AccumulateQueryTiming(g_request_timing, route_us, rpc_us,
+                          retried ? us_since(t_retry) : 0, retried ? 1 : 0);
 
     timer.LogResponse("result=", results.size(), " operations");
     return results;
@@ -2479,13 +2489,17 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     const std::string& key, const std::vector<size_t>& slice_lengths,
     const ReplicateConfig& config) {
-    mooncake::transfer_diag::Scope perf_scope_SD_RPC_UPSERT_START(
-        PerfKey::SD_RPC_UPSERT_START);
     ScopedVLogTimer timer(1, "MasterClient::UpsertStart");
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
+    const auto t_switch = std::chrono::steady_clock::now();
     const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
+    const int64_t switch_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_switch)
+            .count();
     if (!target) {
+        AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
         timer.LogResponse("error_code=", target.error());
         return tl::make_unexpected(target.error());
     }
@@ -2496,12 +2510,21 @@ tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
+    RoutedCallTiming timing;
     auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertStart,
                                             PutStartResult>(
-        *target, /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+        *target, &timing, tenant_id_.value(), key, /*rpc_stat_key=*/0,
         client_id_, key, total_slice_length, config, tenant_id_.value(),
         trace_id);
     timer.LogResponseExpected(result);
+    // The upsert "query" phase is the UpsertStart RPC: expose the same
+    // route/rpc/retry sub-segments the read side reports.
+    const int64_t query_retry_us = timing.route_refresh_us +
+                                   timing.retry_switch_us +
+                                   timing.rpc_retry_us + timing.backoff_us;
+    AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
+                          query_retry_us,
+                          timing.retry_count + timing.backoff_count);
     return result;
 }
 
@@ -2599,8 +2622,6 @@ MasterClient::BatchUpsertStart(
 tl::expected<void, ErrorCode> MasterClient::UpsertEnd(
     const ObjectMeta& object_meta, ReplicaType replica_type,
     const std::string& operation_id) {
-    mooncake::transfer_diag::Scope perf_scope_SD_RPC_UPSERT_END(
-        PerfKey::SD_RPC_UPSERT_END);
     ScopedVLogTimer timer(1, "MasterClient::UpsertEnd");
     timer.LogRequest("key=", object_meta.key);
 
@@ -2702,8 +2723,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
 tl::expected<void, ErrorCode> MasterClient::UpsertRevoke(
     const std::string& key, ReplicaType replica_type,
     const std::string& operation_id) {
-    mooncake::transfer_diag::Scope perf_scope_SD_RPC_UPSERT_REVOKE(
-        PerfKey::SD_RPC_UPSERT_REVOKE);
     ScopedVLogTimer timer(1, "MasterClient::UpsertRevoke");
     timer.LogRequest("key=", key);
 
