@@ -5,4 +5,4 @@
 [submodule "extern/yalantinglibs"]
 	path = extern/yalantinglibs
 	url = https://github.com/BGQ99/yalantinglibs.git
-	branch = feat/urma-wr-ordering
+	branch = feat/urma-ub-reliability
