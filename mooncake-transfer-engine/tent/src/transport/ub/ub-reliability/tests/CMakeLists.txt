@@ -1,13 +1,33 @@
-add_executable(ub_reliability_host_api_test pooled_host_api_test.cpp)
-target_link_libraries(ub_reliability_host_api_test
-                      PRIVATE ub_reliability_portable)
-add_test(NAME ub_reliability_host_api_test COMMAND ub_reliability_host_api_test)
+if(NOT TARGET ub_reliability_host_api_test)
+  add_executable(ub_reliability_host_api_test pooled_host_api_test.cpp)
+  target_link_libraries(ub_reliability_host_api_test
+                        PRIVATE ub_reliability_portable)
+  add_test(NAME ub_reliability_host_api_test COMMAND ub_reliability_host_api_test)
 
-if(TARGET ub_reliability_device)
-  add_executable(ub_reliability_device_test device_test.cpp fake_urma.cpp)
-  target_link_libraries(ub_reliability_device_test
-                        PRIVATE ub_reliability_device)
-  add_test(NAME ub_reliability_device_test COMMAND ub_reliability_device_test)
+  if(TARGET ub_reliability_device)
+    add_executable(ub_reliability_device_test device_test.cpp fake_urma.cpp)
+    target_link_libraries(ub_reliability_device_test
+                          PRIVATE ub_reliability_device)
+    add_test(NAME ub_reliability_device_test COMMAND ub_reliability_device_test)
+  endif()
+endif()
+
+if(MOONCAKE_YLT_UB_RELIABILITY AND NOT TARGET ub_reliability_ylt_test)
+  # Consume headers only. The fake provider supplies the native entry points.
+  add_executable(ub_reliability_ylt_test ylt_ordering_test.cpp fake_urma.cpp)
+  target_compile_features(ub_reliability_ylt_test PRIVATE cxx_std_20)
+  target_compile_definitions(ub_reliability_ylt_test PRIVATE YLT_ENABLE_URMA
+    YLT_URMA_RELIABILITY_PROVIDER="ylt_urma_reliable_backend.h")
+  if(NOT YLT_URMA_HAS_JFC_MODERATION)
+    target_compile_definitions(ub_reliability_ylt_test PRIVATE
+                               YLT_URMA_NO_JFC_MODERATION)
+  endif()
+  target_include_directories(ub_reliability_ylt_test PRIVATE
+    "$<TARGET_PROPERTY:yalantinglibs,INTERFACE_INCLUDE_DIRECTORIES>")
+  target_link_libraries(ub_reliability_ylt_test PRIVATE ub_reliability_device
+                                                     ${CMAKE_DL_LIBS})
+  add_test(NAME ub_reliability_ylt_test COMMAND ub_reliability_ylt_test)
+  set_tests_properties(ub_reliability_ylt_test PROPERTIES TIMEOUT 30)
 endif()
 
 if(TARGET ub_reliability_tent)
