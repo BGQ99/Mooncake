@@ -194,6 +194,8 @@ std::optional<Lease> Device::Impl::tryLease(const Candidate& path,
         if (lane.idle.empty()) return {};
         p->slot = lane.idle.back();
         lane.idle.pop_back();
+        if (options.collect_send_stats && p->tx.opcode == URMA_OPC_SEND_IMM)
+            ++send_stats.leases;
         ++lane.slots[p->slot].outstanding;
         ++lane.sends;
     } else {
@@ -240,6 +242,11 @@ void Device::Impl::releaseUnused(Lease lease) {
     }
     if (!p->receive) {
         auto& member = lane.slots[p->slot];
+        if (options.collect_send_stats && p->slot &&
+            p->tx.opcode == URMA_OPC_SEND_IMM) {
+            ++send_stats.returned;
+            if (member.retired) ++send_stats.retired;
+        }
         --member.outstanding;
         if (p->slot && !member.retired) lane.idle.push_back(p->slot);
         if (p->slot && member.retired && options.background_maintenance) {
@@ -290,6 +297,9 @@ PostAcceptance Device::Impl::post(AttemptToken token, const Candidate&,
         rejected = bad == &p->tx;
     }
     if (!p->result) return PostAcceptance::kAccepted;
+    if (options.collect_send_stats && p->slot &&
+        p->tx.opcode == URMA_OPC_SEND_IMM)
+        ++send_stats.failures;
     diag::fault(options, lane, *p, rejected ? "post_rejected" : "post_unknown",
                 p->result);
     if (rejected && p->slot) {
@@ -417,10 +427,19 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
     if (stopping) return ESHUTDOWN;
     const bool message =
         rx || (tx->opcode != URMA_OPC_READ && tx->opcode != URMA_OPC_WRITE);
-    const bool needs_order = message || tx->flag.bs.fence ||
-                             tx->flag.bs.comp_order || tx->flag.bs.place_order;
-    const bool routed = !ordered && !needs_order;
-    if (needs_order && routed_pending) return EAGAIN;
+    const bool barrier = tx && (tx->flag.bs.fence || tx->flag.bs.comp_order ||
+                                tx->flag.bs.place_order);
+    const bool pooled_send = options.software_ordered_send_imm && !rx &&
+                             tx->opcode == URMA_OPC_SEND_IMM && !barrier;
+    const bool needs_order = message || barrier;
+    // RECV pins the anchor but must not prevent borrowing send members.
+    // An ordered SQ operation is a barrier in both directions.
+    if (pooled_send && lanes[active].slots.front().outstanding) return EAGAIN;
+    if (pooled_send && !ordered && routed_pending) return EAGAIN;
+    const bool routed = pooled_send || (!ordered && !needs_order);
+    if (needs_order && routed_pending && !pooled_send &&
+        !(rx && options.software_ordered_send_imm && ordered))
+        return EAGAIN;
     if (needs_order && needs_peer_confirmation) return ENOTCONN;
     const Target* target = nullptr;
     const ReadyPaths* ready = nullptr;
@@ -446,7 +465,7 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
     for (size_t i = 0; i < lanes.size(); ++i) {
         size_t index = active;
         size_t route = active;
-        if (routed) {
+        if (routed && !pooled_send) {
             int rc =
                 chooseReadWritePath(*target, rotation, rejected, ready, route);
             if (rc) return rc;
@@ -465,7 +484,10 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
             rx ? lane.rail.jfr.depth
                : (routed ? send_capacity : lane.rail.jetty.jfs_cfg.depth);
         if (routed && options.pool_enabled) capacity += failed_pending;
-        if (queue.size() >= capacity) return EAGAIN;
+        if (queue.size() >= capacity || (pooled_send && lane.idle.empty())) {
+            if (pooled_send && options.collect_send_stats) ++send_stats.pressure;
+            return EAGAIN;
+        }
         auto p = std::make_shared<Pending>();
         p->index = index;
         p->route = route;
@@ -501,7 +523,7 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         if (auto settlement = engine.progress(result.token, true)) {
             if (pending.erase(result.token)) queue.pop_back();
             // A synchronously rejected WR never reaches settle().
-            if (routed && p->token && p->result != EAGAIN) {
+            if (routed && !pooled_send && p->token && p->result != EAGAIN) {
                 if (auto& stats = target->edges[route]->traffic)
                     ++stats->window.errors;
             }
@@ -510,13 +532,18 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
                                     p->result == URMA_FAIL;
             if (link_error) failAttempt(*p, true);
             releaseUnused(std::move(settlement->lease));
-            if (!link_error || !routed) return p->result;
+            if (!link_error || !routed || pooled_send) return p->result;
             // Zero acceptance is the only safe immediate replay. Try each
             // other rail once; never reuse an errored member.
             rejected.push_back(index);
             continue;
         }
-        if (routed) {
+        if (pooled_send && options.collect_send_stats) {
+            ++send_stats.submitted;
+            ++send_stats.by_slot[p->slot];
+            send_stats.peak = std::max(send_stats.peak, routed_pending);
+        }
+        if (routed && !pooled_send) {
             rotation = (route + 1) % target->edges.size();
             if (active != index) needs_peer_confirmation = true;
             active = index;
@@ -702,7 +729,7 @@ void Device::Impl::settle(AttemptToken token) {
             }
         }
     }
-    if (p.routed) {
+    if (p.routed && p.tx.opcode != URMA_OPC_SEND_IMM) {
         if (auto& stats = p.target->edges[p.route]->traffic) {
             auto& w = stats->window;
             if (!p.unknown && settlement->execution == Execution::kSucceeded) {
@@ -714,7 +741,8 @@ void Device::Impl::settle(AttemptToken token) {
             }
         }
     }
-    if (p.routed && settlement->execution == Execution::kSucceeded) {
+    if (p.routed && p.tx.opcode != URMA_OPC_SEND_IMM &&
+        settlement->execution == Execution::kSucceeded) {
         const auto settled = Clock::now();
         if (timings.size() < timing_limit) {
             const auto ns = [](Clock::time_point t) {
@@ -968,6 +996,9 @@ int Device::pollJfc(int count, urma_cr_t* records, bool* unknown,
     std::lock_guard guard(d.lock);
     if (d.closed) return -ESHUTDOWN;
     d.progress();
+    if (d.options.fail_on_rail_fault && !d.stopping &&
+        !d.lanes[d.active].eligible)
+        return -EIO;
     int out = 0;
     auto emit = [&](const Pending& p) {
         if (!p.notify && p.cr.status == URMA_CR_SUCCESS) return;

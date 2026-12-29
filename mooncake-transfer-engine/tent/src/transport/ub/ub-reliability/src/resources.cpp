@@ -163,6 +163,10 @@ Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
                                        std::unique_ptr<Device>* rollback) {
+    if (options.software_ordered_send_imm &&
+        (rails.size() != 1 || !options.pool_enabled || !options.claim ||
+         options.unordered_pool_completions))
+        return {};
     if (rails.empty() || !options.logical_id ||
         (options.native_probe &&
          (!options.max_inflight_per_port || !options.peer_budget)) ||
@@ -175,6 +179,8 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
         options.refill_interval.count() < 0)
         return {};
     auto impl = std::make_unique<Impl>();
+    if (options.collect_send_stats && options.software_ordered_send_imm)
+        impl->send_stats.by_slot.resize(options.send_jettys_per_rail + 1);
     impl->options = std::move(options);
     if (impl->options.param_error_invalidate_threshold)
         impl->param_errors =
@@ -639,6 +645,23 @@ int Device::unimportJetty(urma_target_jetty_t* target) {
         impl_->reclaimImports();
     }
     return rc;
+}
+
+SendPoolStats Device::sendPoolStats() const {
+    std::lock_guard guard(impl_->lock);
+    return impl_->send_stats;
+}
+
+urma_target_seg_t* Device::borrowLocalSegment(urma_target_seg_t* segment) {
+    std::lock_guard guard(impl_->lock);
+    if (impl_->stopping || impl_->lanes.size() != 1 || !segment ||
+        segment->urma_ctx != impl_->lanes.front().rail.context.get() ||
+        !segment->seg.len)
+        return nullptr;
+    auto handle = acquire(impl_->segments, 1, [](urma_target_seg_t*) { return 0; },
+                          [&](size_t, Segment&) { return segment; });
+    if (handle) handle->seg = segment->seg;
+    return handle;
 }
 
 urma_target_seg_t* Device::registerSegment(

@@ -31,6 +31,12 @@ struct Rail {
     uint32_t probe_queue_depth{};  // Optional provider-specific JFC/JFS limit.
 };
 
+struct SendPoolStats {
+    uint64_t submitted{}, leases{}, returned{}, pressure{}, failures{}, retired{};
+    size_t peak{};
+    std::vector<uint64_t> by_slot;
+};
+
 struct Options {
     uint32_t logical_id{1};
     // Per rail, in addition to the stable advertised Jetty for ordered I/O.
@@ -79,6 +85,13 @@ struct Options {
     // Per-second routed READ/WRITE statistics. Called outside the device
     // lock by background maintenance and on close. Do not re-enter.
     void (*path_stats_log)(const char*) noexcept {};
+    // Dedicated single-rail RM message endpoint. Peer restores SEND_IMM
+    // order in software. This does not permit replay after acceptance.
+    bool software_ordered_send_imm{};
+    bool collect_send_stats{};
+    // Fail a single-rail socket immediately, including a receive-only peer.
+    // The owner must beginStop() and keep polling to drain outstanding WRs.
+    bool fail_on_rail_fault{};
 };
 
 enum class PathState {
@@ -202,6 +215,9 @@ class Device final {
     int pollJfc(int count, urma_cr_t* records, bool* unknown,
                 size_t* timeout_lanes);
 
+    // The owner pins the registration and its storage through close().
+    urma_target_seg_t* borrowLocalSegment(urma_target_seg_t* segment);
+    SendPoolStats sendPoolStats() const;
     void capturePathTimings(size_t limit);
     std::vector<PathTiming> takePathTimings();
 

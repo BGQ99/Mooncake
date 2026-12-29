@@ -299,6 +299,7 @@ struct Device::Impl final : PooledHost, PooledLanePool {
         return l.rail.jfc.depth -
                (options.pool_enabled ? options.jfc_reserve : 0);
     }
+    SendPoolStats send_stats;
     size_t routed_pending{}, failed_pending{};
     PooledReliability engine;
 
