@@ -1,6 +1,7 @@
 #include "client_service.h"
 
 #include <boost/algorithm/string.hpp>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include "ascii_string.h"
@@ -47,10 +48,12 @@
 #include "config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "cvm/cvm_keys.h"
+#include "random.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
 #include "types.h"
+#include "ub/ub_health_reporter.h"
 #include "client_buffer.h"
 #include "common/network.h"
 #include "config/client_host_identity_config.h"
@@ -359,7 +362,9 @@ bool AllAllocatedTransfersSucceeded(const ReplicaTransferSummary& summary) {
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                                   const ReplicaTransferSummary& summary) {
     if (config.nof_replica_num == 0 && config.dfs_replica_num == 0) {
-        return summary.allocated_memory_replicas > 0;
+        return summary.allocated_memory_replicas > 0 ||
+               (config.AllowsNofSsdFallback() &&
+                summary.allocated_nof_replicas == 1);
     }
     if (DetermineReplicaWriteMode(config) ==
         ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
@@ -472,6 +477,47 @@ FinalizeDecision DetermineFinalizeDecision(
     return slice_size;
 }
 
+int ResolveStoreLeaseIntervalSec() {
+    const char* raw = std::getenv("MC_STORE_LEASE_INTERVAL_SEC");
+    if (raw == nullptr) return kDefaultStoreLeaseIntervalSec;
+    if (raw[0] == '\0') {
+        LOG(WARNING) << "event=store_lease_interval_invalid"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=<empty>"
+                     << " fallback=" << kDefaultStoreLeaseIntervalSec;
+        return kDefaultStoreLeaseIntervalSec;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0') {
+        LOG(WARNING) << "event=store_lease_interval_invalid"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " reason=not_an_integer"
+                     << " fallback=" << kDefaultStoreLeaseIntervalSec;
+        return kDefaultStoreLeaseIntervalSec;
+    }
+    if (parsed < kMinStoreLeaseIntervalSec) {
+        LOG(WARNING) << "event=store_lease_interval_clamped"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " clamped_to=" << kMinStoreLeaseIntervalSec;
+        return kMinStoreLeaseIntervalSec;
+    }
+    if (parsed > kMaxStoreLeaseIntervalSec) {
+        LOG(WARNING) << "event=store_lease_interval_clamped"
+                     << " env=MC_STORE_LEASE_INTERVAL_SEC value=" << raw
+                     << " clamped_to=" << kMaxStoreLeaseIntervalSec;
+        return kMaxStoreLeaseIntervalSec;
+    }
+    return static_cast<int>(parsed);
+}
+
+void ApplyFlagEnvIfExplicitlySet(const char* flag_name, const char* env_name,
+                                 const std::string& value) {
+    gflags::CommandLineFlagInfo info;
+    if (gflags::GetCommandLineFlagInfo(flag_name, &info) && !info.is_default) {
+        ::setenv(env_name, value.c_str(), 1);
+    }
+}
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
@@ -514,6 +560,10 @@ Client::Client(const std::string& local_hostname,
         LOG(INFO) << "Client metrics disabled (set MC_STORE_CLIENT_METRIC=1 to "
                      "enable)";
     }
+
+    store_lease_interval_sec_ = ResolveStoreLeaseIntervalSec();
+    LOG(INFO) << "Store lease loop interval: " << store_lease_interval_sec_
+              << "s";
 }
 
 Client::~Client() {
@@ -535,9 +585,13 @@ Client::~Client() {
         leader_monitor_thread_.join();
     }
 
-    routing_refresh_running_ = false;
-    if (routing_refresh_thread_.joinable()) {
-        routing_refresh_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(route_watch_mutex_);
+        route_watch_running_ = false;
+    }
+    route_watch_cv_.notify_all();
+    if (route_watch_thread_.joinable()) {
+        route_watch_thread_.join();
     }
 
     {
@@ -599,10 +653,15 @@ Client::~Client() {
 
     // Clear any remaining segments
     {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        std::scoped_lock lock(mounted_segments_mutex_,
+                              mounted_segments_view_mutex_);
         mounted_segments_.clear();
         gracefully_unmounting_segments_.clear();
     }
+    store_lease_running_ = false;
+    if (store_lease_thread_.joinable()) store_lease_thread_.join();
+    if (store_lease_id_ != 0)
+        (void)EtcdHelper::RevokeLease(store_lease_id_);
 
     for (auto& entry : graceful_cleanup_callbacks) {
         if (entry.second) {
@@ -928,11 +987,16 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
                            << kInitialLeaderReadyTimeout.count() << " seconds";
                 return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             }
-            auto err =
-                ConnectToCvmSubmasters(ha_backend_spec.value()->connstring);
-            if (err != ErrorCode::OK) {
-                return err;
-            }
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  kInitialLeaderReadyTimeout;
+            auto err = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            do {
+                err = ConnectToCvmSubmasters(ha_backend_spec.value()->connstring);
+                if (err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) break;
+                if (std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            } while (std::chrono::steady_clock::now() < deadline);
+            if (err != ErrorCode::OK) return err;
             direct_master_address_.clear();
             etcd_connstring_ = ha_backend_spec.value()->connstring;
             return ErrorCode::OK;
@@ -996,25 +1060,32 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             return err;
         }
 
-        // Discover cluster namespaces that have registered masters by scanning
-        // the /cvm/ key space for /cvm/<ns>/masters/<master_id> keys.
+        // Discover namespaces from actual registration leaves and the routing key.
+        // Other records under submasters/ do not establish a registry.
         const std::string cvm_root(std::string(mooncake::cvm::kCvmRootPrefix));
         const std::string cvm_root_end = mooncake::cvm::PrefixEnd(cvm_root);
-        const std::string masters_suffix("/masters/");
-        std::string json;
-        EtcdRevisionId revision = 0;
-        err = EtcdHelper::GetRangeAsJson(
-            cvm_root.data(), cvm_root.size(), cvm_root_end.data(),
-            cvm_root_end.size(), 0 /* no limit */, json, revision);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR)
-                << "ConnectToCvmSubmasters: failed to scan /cvm/ prefix: "
-                << err;
-            return err;
-        }
-
         std::set<std::string> namespaces;
+        bool subscribed = false;
         {
+            std::lock_guard<std::mutex> lock(route_watch_mutex_);
+            subscribed = route_watch_running_;
+        }
+        const auto configured_namespace = master_client_.RoutingNamespace();
+        if (subscribed && !configured_namespace.empty()) {
+            namespaces.insert(configured_namespace);
+        } else {
+            std::string json;
+            EtcdRevisionId revision = 0;
+            err = EtcdHelper::GetRangeAsJson(
+                cvm_root.data(), cvm_root.size(), cvm_root_end.data(),
+                cvm_root_end.size(), 0, json, revision, /*serializable=*/false,
+                /*at_revision=*/0, /*keys_only=*/true);
+            if (err != ErrorCode::OK) {
+                LOG(ERROR)
+                    << "ConnectToCvmSubmasters: cannot discover namespaces: "
+                    << err;
+                return err;
+            }
             Json::Value root;
             Json::CharReaderBuilder reader;
             std::string errors;
@@ -1034,20 +1105,19 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                 if (!key.starts_with(cvm_root)) {
                     continue;
                 }
-                const size_t ns_begin = cvm_root.size();
-                const size_t masters_pos = key.find(masters_suffix, ns_begin);
-                // Key layout: /cvm/<ns>/masters/<master_id>. Reject namespaces
-                // containing '/' (not a valid masters key).
-                if (masters_pos == std::string::npos ||
-                    key.find('/', ns_begin) != masters_pos) {
-                    continue;
+                const auto ns_end = key.find('/', cvm_root.size());
+                if (ns_end == std::string::npos || ns_end == cvm_root.size()) continue;
+                const auto ns = key.substr(cvm_root.size(), ns_end - cvm_root.size());
+                if (key == cvm::RouteTableKey(ns) ||
+                    !cvm::MasterIdFromRegistrationKey(
+                         key, cvm::MasterRegistrationPrefix(ns)).empty()) {
+                    namespaces.insert(ns);
                 }
-                namespaces.insert(key.substr(ns_begin, masters_pos - ns_begin));
             }
         }
         if (namespaces.empty()) {
-            LOG(ERROR) << "ConnectToCvmSubmasters: no /cvm/<ns>/masters/ "
-                          "registry found in etcd";
+            LOG(ERROR) << "ConnectToCvmSubmasters: no CVM registration or route "
+                          "table found in etcd";
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (namespaces.size() > 1) {
@@ -1060,127 +1130,44 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                          << oss.str() << "); using the first one";
         }
 
-        // Try each namespace; within a namespace, prefer primaries ordered by
-        // registration time (first-registered first), matching the
-        // CvmController first-come-first-served ranking. Fall back to standbys
-        // only if no primary is reachable, so the client can still bootstrap.
         for (const auto& ns : namespaces) {
-            std::vector<cvm::MasterRegistration> masters;
-            ViewVersionId version = 0;
-            err = cvm::EtcdViewStore::LoadAllMasters(ns, masters, version);
-            if (err != ErrorCode::OK) {
-                LOG(WARNING) << "ConnectToCvmSubmasters: LoadAllMasters failed "
-                                "for namespace "
-                             << ns << ": " << err;
-                continue;
-            }
-            std::sort(masters.begin(), masters.end(),
-                      [](const cvm::MasterRegistration& a,
-                         const cvm::MasterRegistration& b) {
-                          if (a.registered_at_ms != b.registered_at_ms) {
-                              return a.registered_at_ms < b.registered_at_ms;
-                          }
-                          return a.master_id < b.master_id;
-                      });
-
-            auto try_connect_group = [&](bool primaries_only) {
-                for (const auto& reg : masters) {
-                    if (primaries_only &&
-                        reg.role !=
-                            static_cast<int32_t>(cvm::MasterRole::kPrimary)) {
-                        continue;
-                    }
-                    auto connect_err = master_client_.Connect(reg.address);
-                    if (connect_err != ErrorCode::OK) {
-                        LOG(WARNING) << "ConnectToCvmSubmasters: connect to "
-                                     << reg.master_id << " (" << reg.address
-                                     << ") failed: " << toString(connect_err);
-                        continue;
-                    }
-                    cvm_cluster_namespace_ = ns;
-                    // 收集该 namespace 下所有 primary 地址，用于 client 侧全量
-                    // mount 与多 submaster 心跳（同一 segment 挂到所有
-                    // submaster）。
-                    {
-                        std::lock_guard<std::mutex> lock(
-                            cvm_submaster_addresses_mutex_);
-                        cvm_submaster_addresses_.clear();
-                        // 去重：etcd 中可能存在指向同一 address 的重复 primary
-                        // 注册（如重启残留 lease），不去重会导致全量 mount
-                        // 对同一 submaster 重复调用、master 日志刷屏。
-                        std::set<std::string> seen;
-                        for (const auto& reg2 : masters) {
-                            if (reg2.role == static_cast<int32_t>(
-                                                 cvm::MasterRole::kPrimary) &&
-                                !reg2.address.empty() &&
-                                seen.insert(reg2.address).second) {
-                                cvm_submaster_addresses_.push_back(
-                                    reg2.address);
-                            }
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(leader_switch_mutex_);
-                        current_master_view_.reset();
-                    }
-                    // Seed cluster_id_ with the CVM namespace so
-                    // TryLoadRoutingOnce skips fsdir-based discovery: GetFsdir
-                    // returns an empty string when the submaster has no storage
-                    // root configured, which would otherwise leave the
-                    // partition routing permanently unloaded.
-                    {
-                        std::lock_guard<std::mutex> lock(routing_load_mutex_);
-                        cluster_id_ = ns;
-                    }
-                    last_ping_success_.store(true);
-                    LOG(INFO)
-                        << "ConnectToCvmSubmasters: connected to submaster "
-                        << reg.master_id << " (" << reg.address
-                        << ", role=" << reg.role << ", namespace=" << ns << ")";
-                    return ErrorCode::OK;
+            (void)master_client_.LoadRoutingFromEtcd(etcd_endpoints, ns);
+            if (master_client_.RouteRevision() == 0) continue;
+            auto addresses = master_client_.GetSubmasterAddresses();
+            for (const auto& address : addresses) {
+                if (master_client_.Connect(address) != ErrorCode::OK) continue;
+                cvm_cluster_namespace_ = ns;
+                {
+                    std::lock_guard<std::mutex> lock(cvm_submaster_addresses_mutex_);
+                    cvm_submaster_addresses_ = addresses;
                 }
-                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-            };
-
-            if (try_connect_group(true) == ErrorCode::OK) {
+                {
+                    std::lock_guard<std::mutex> lock(leader_switch_mutex_);
+                    current_master_view_.reset();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(routing_load_mutex_);
+                    cluster_id_ = ns;
+                }
+                last_ping_success_.store(true);
                 return ErrorCode::OK;
             }
-            if (try_connect_group(false) == ErrorCode::OK) {
-                return ErrorCode::OK;
-            }
-            LOG(WARNING) << "ConnectToCvmSubmasters: no reachable master in "
-                            "namespace "
-                         << ns;
         }
-
-        LOG(ERROR) << "ConnectToCvmSubmasters: no reachable submaster in any "
-                      "CVM namespace";
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
     void Client::LoadPartitionRouting() {
-        // Routing is only meaningful in HA mode where etcd is available.
-        if (etcd_connstring_.empty()) {
-            LOG(INFO) << "LoadPartitionRouting skipped: non-HA mode (no etcd "
-                         "endpoints)";
+        if (etcd_connstring_.empty() || cvm_cluster_namespace_.empty()) {
             return;
         }
-        LOG(INFO) << "LoadPartitionRouting: etcd_endpoints=["
-                  << etcd_connstring_ << "]";
-
-        // First attempt (best effort). A failure here must not fail client
-        // startup; the refresh loop started below keeps retrying until it
-        // succeeds.
-        TryLoadRoutingOnce();
-
-        // Start the periodic refresh/retry loop unconditionally in HA mode, so
-        // a first-attempt failure (etcd temporarily unavailable, GetFsdir
-        // hiccup) is retried on the next cycle instead of leaving the client
-        // permanently in single-master fallback.
-        if (!routing_refresh_running_.exchange(true)) {
-            routing_refresh_thread_ =
-                std::thread([this]() { this->RoutingRefreshThreadMain(); });
+        {
+            std::lock_guard<std::mutex> lock(route_watch_mutex_);
+            route_watch_running_ = true;
         }
+
+        TryLoadRoutingOnce();
+        RefreshSubmasterAddresses();
+        route_watch_thread_ = std::thread([this] { RouteWatchLoop(); });
     }
 
     void Client::TryLoadRoutingOnce() {
@@ -1241,19 +1228,138 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                   << cluster_id;
     }
 
-    void Client::RoutingRefreshThreadMain() {
-        // Refresh cadence aligned with SlotOwnerHeartbeat (5s) and
-        // CvmController role reconciliation (5s). Slot migration is a
-        // low-frequency event, so a fixed sleep (rather than a fast poll) keeps
-        // steady-state etcd load low while still picking up changes promptly.
-        constexpr auto kRefreshInterval = std::chrono::milliseconds(5000);
+    void Client::RouteWatchLoop() {
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono;
+        const auto ns = master_client_.RoutingNamespace();
+        if (ns.empty()) {
+            return;
+        }
+        const auto key = cvm::RouteTableKey(ns);
+        static std::atomic<uint64_t> next_watch_id{0};
+        const auto handle =
+            "route-watch-" + std::to_string(next_watch_id.fetch_add(1));
+        struct WatchState {
+            Client& client;
+            EtcdRevisionId cursor{0};
+            Clock::time_point last_activity{Clock::now()};
+            bool changed{false};
+            bool broken{false};
+            bool reload{false};
+        } state{*this};
+        const auto on_event = [](void* ctx, const char*, size_t,
+                                 const char* value, size_t size, int type,
+                                 int64_t revision) {
+            auto& state = *static_cast<WatchState*>(ctx);
+            std::lock_guard<std::mutex> lock(state.client.route_watch_mutex_);
+            state.last_activity = Clock::now();
+            if (type == 0) {
+                const auto before = state.client.master_client_.RouteRevision();
+                const auto err = state.client.master_client_.ApplyRouteTable(
+                    std::string_view(value, size), revision);
+                state.reload = state.reload || err != ErrorCode::OK;
+                state.changed =
+                    state.changed ||
+                    state.client.master_client_.RouteRevision() > before;
+            } else if (type == 2) {
+                state.broken = true;
+            } else if (type == 1 || type == 3) {
+                state.reload = true;
+            }
+            if (!state.reload && (type == 0 || type == 4)) {
+                state.cursor = std::max(state.cursor, revision);
+            }
+            state.client.route_watch_cv_.notify_all();
+        };
 
-        while (routing_refresh_running_.load()) {
-            std::this_thread::sleep_for(kRefreshInterval);
-            TryLoadRoutingOnce();
-            // CVM 多 submaster：同步刷新已发现的 primary 地址，并对新增的
-            // submaster 全量 mount，处理运行期 submaster 增删。
-            RefreshSubmasterAddresses();
+        master_client_.ReloadRouteTable(false, state.cursor);
+        auto next_reload = Clock::now() + seconds(randomUniform(0, 3600));
+        int backoff_ms = 500;
+        std::unique_lock<std::mutex> lock(route_watch_mutex_);
+        while (route_watch_running_) {
+            state.broken = false;
+            state.changed = false;
+            state.last_activity = Clock::now();
+            const auto start_revision = state.cursor + 1;
+            lock.unlock();
+            const auto watch = EtcdHelper::WatchKeyFromRevision(
+                key, handle, start_revision, &state, on_event);
+            lock.lock();
+            while (route_watch_running_ && watch == ErrorCode::OK &&
+                   !state.broken && !state.reload) {
+                if (state.changed) {
+                    state.changed = false;
+                    backoff_ms = 500;
+                    lock.unlock();
+                    RefreshSubmasterAddresses();
+                    lock.lock();
+                    continue;
+                }
+                const auto now = Clock::now();
+                if (now >= next_reload) {
+                    next_reload = now + seconds(randomUniform(2880, 4320));
+                    const auto before = master_client_.RouteRevision();
+                    lock.unlock();
+                    EtcdRevisionId read_revision = 0;
+                    const auto err =
+                        master_client_.ReloadRouteTable(false, read_revision);
+                    const auto current = master_client_.RouteRevision();
+                    lock.lock();
+                    if (err == ErrorCode::OK && current > before &&
+                        current > state.cursor) {
+                        state.cursor = std::max(state.cursor, read_revision);
+                        state.changed = true;
+                        state.broken = true;
+                    }
+                    continue;
+                }
+                const auto liveness_deadline =
+                    state.last_activity + minutes(20);
+                if (now >= liveness_deadline) {
+                    break;
+                }
+                route_watch_cv_.wait_until(
+                    lock, std::min(next_reload, liveness_deadline));
+            }
+
+            lock.unlock();
+            (void)EtcdHelper::CancelWatchWithPrefix(handle.data(),
+                                                    handle.size());
+            while (EtcdHelper::WaitWatchWithPrefixStopped(
+                       handle.data(), handle.size(), 1000) != ErrorCode::OK) {
+                // The callback context must remain alive until the watch exits.
+            }
+            lock.lock();
+            if (state.changed && route_watch_running_) {
+                lock.unlock();
+                RefreshSubmasterAddresses();
+                lock.lock();
+            }
+            if (state.reload) {
+                if (route_watch_cv_.wait_for(
+                        lock, milliseconds(randomUniform(0, 5000)),
+                        [this] { return !route_watch_running_; })) {
+                    break;
+                }
+                lock.unlock();
+                EtcdRevisionId read_revision = 0;
+                const auto result =
+                    master_client_.ReloadRouteTable(false, read_revision);
+                lock.lock();
+                if ((result == ErrorCode::OK ||
+                     result == ErrorCode::ETCD_KEY_NOT_EXIST) &&
+                    read_revision >= start_revision) {
+                    state.cursor = read_revision;
+                    state.reload = false;
+                    lock.unlock();
+                    RefreshSubmasterAddresses();
+                    lock.lock();
+                }
+            }
+            route_watch_cv_.wait_for(lock,
+                                     milliseconds(randomUniform(0, backoff_ms)),
+                                     [this] { return !route_watch_running_; });
+            backoff_ms = std::min(backoff_ms * 2, 30000);
         }
     }
 
@@ -1357,6 +1463,174 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         if (!task_poll_running_.exchange(true)) {
             task_poll_thread_ =
                 std::thread([this]() { this->TaskPollThreadMain(); });
+        }
+    }
+
+    ErrorCode Client::EnsureStoreRegistration(const std::string& endpoint) {
+        const auto ns = master_client_.RoutingNamespace();
+        if (endpoint.empty()) return ErrorCode::INVALID_PARAMS;
+        if (ns.empty()) {
+            std::lock_guard<std::mutex> addr_lock(
+                cvm_submaster_addresses_mutex_);
+            return cvm_submaster_addresses_.empty()
+                       ? ErrorCode::OK
+                       : ErrorCode::INVALID_PARAMS;
+        }
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        bool new_lease = false;
+        if (store_lease_id_ == 0) {
+            auto err = EtcdHelper::GrantLease(10, store_lease_id_);
+            if (err != ErrorCode::OK) return err;
+            store_lease_namespace_ = ns;
+            new_lease = true;
+        }
+        const auto err = cvm::EtcdViewStore::RegisterStoreWithLease(
+            store_lease_namespace_, endpoint, UuidToString(client_id_),
+            store_lease_id_);
+        if (err != ErrorCode::OK) {
+            if (new_lease) {
+                (void)EtcdHelper::RevokeLease(store_lease_id_);
+                store_lease_id_ = 0;
+            }
+            return err;
+        }
+        store_registered_endpoints_.insert(endpoint);
+        store_registration_cleanup_pending_.erase(endpoint);
+        // Ask the lease loop for a prompt UB health report instead of writing
+        // it here: mount must never wait on health reporting, and the etcd
+        // writes belong to the lease thread (§3.1, INV-3).
+        store_lease_report_requested_.store(true, std::memory_order_release);
+        if (!store_lease_running_.exchange(true)) {
+            store_lease_thread_ =
+                std::thread([this] { StoreLeaseThreadMain(); });
+        }
+        return ErrorCode::OK;
+    }
+
+    void Client::SetUbHealthReporter(
+        std::shared_ptr<UbHealthReporter> reporter) {
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        ub_health_reporter_ = std::move(reporter);
+    }
+
+    void Client::ReportUbHealth() {
+        std::shared_ptr<UbHealthReporter> reporter;
+        std::string ns;
+        std::vector<std::string> endpoints;
+        std::string instance;
+        EtcdLeaseId lease = 0;
+        {
+            // Only the inputs are copied under the lock: the etcd writes below
+            // must not hold store_lease_mutex_, which the mount / unmount paths
+            // need. Holding it across a slow Put would stall them for the Put
+            // timeout (5s) per endpoint.
+            std::lock_guard<std::mutex> lock(store_lease_mutex_);
+            if (!ub_health_reporter_ || store_lease_id_ == 0 ||
+                store_registered_endpoints_.empty()) {
+                return;
+            }
+            reporter = ub_health_reporter_;
+            ns = store_lease_namespace_;
+            endpoints.assign(store_registered_endpoints_.begin(),
+                             store_registered_endpoints_.end());
+            instance = UuidToString(client_id_);
+            lease = store_lease_id_;
+        }
+        // One snapshot, one key per endpoint; the reporter only logs on
+        // failure and never throws.
+        (void)reporter->ReportOnce(ns, endpoints, instance, lease);
+    }
+
+    void Client::ReleaseStoreRegistrationIfUnused(
+        const std::string& endpoint) {
+        if (std::any_of(mounted_segments_.begin(), mounted_segments_.end(),
+                        [&](const auto& entry) {
+                            return entry.second.te_endpoint == endpoint;
+                        })) return;
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        if (store_registered_endpoints_.erase(endpoint) == 0) return;
+        if (store_registered_endpoints_.empty()) {
+            if (store_lease_id_ != 0)
+                (void)EtcdHelper::RevokeLease(store_lease_id_);
+            store_lease_id_ = 0;
+            store_registration_cleanup_pending_.clear();
+        } else {
+            store_registration_cleanup_pending_.insert(endpoint);
+        }
+    }
+
+    void Client::StoreLeaseThreadMain() {
+        while (store_lease_running_.load()) {
+            const auto cycle_started = std::chrono::steady_clock::now();
+            // A report requested by a registration is served by this cycle.
+            store_lease_report_requested_.store(false,
+                                                std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(store_lease_mutex_);
+                for (auto it = store_registration_cleanup_pending_.begin();
+                     it != store_registration_cleanup_pending_.end();) {
+                    const auto key = cvm::StoreRegistrationKey(
+                        store_lease_namespace_, *it);
+                    // Drop the endpoint's health key with its registration so
+                    // a released endpoint leaves no evidence behind.
+                    const auto err = EtcdHelper::TxnCompareAndPut(
+                        {{key, EtcdHelper::TxnCompareKind::kValueEquals,
+                          UuidToString(client_id_)}},
+                        {},
+                        {key,
+                         cvm::StoreUbHealthKey(store_lease_namespace_, *it)});
+                    if (err == ErrorCode::OK ||
+                        err == ErrorCode::ETCD_TRANSACTION_FAIL) {
+                        it = store_registration_cleanup_pending_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (store_lease_id_ != 0 &&
+                    EtcdHelper::KeepAliveOnce(store_lease_id_, 1000) !=
+                        ErrorCode::OK) {
+                    store_lease_id_ = 0;
+                }
+                if (store_lease_id_ == 0 &&
+                    !store_registered_endpoints_.empty()) {
+                    EtcdLeaseId replacement = 0;
+                    if (EtcdHelper::GrantLease(10, replacement) == ErrorCode::OK) {
+                        bool registered = true;
+                        for (const auto& endpoint : store_registered_endpoints_) {
+                            if (cvm::EtcdViewStore::RegisterStoreWithLease(
+                                    store_lease_namespace_, endpoint,
+                                    UuidToString(client_id_), replacement) !=
+                                ErrorCode::OK) {
+                                registered = false;
+                            }
+                        }
+                        if (registered) {
+                            store_lease_id_ = replacement;
+                        } else {
+                            (void)EtcdHelper::RevokeLease(replacement);
+                        }
+                    }
+                }
+            }
+            // Piggyback the UB port report on the heartbeat (§3.1): same
+            // thread, so a reporter that stalls also stops the keepalive and
+            // both pieces of evidence expire together. The writes run outside
+            // store_lease_mutex_, so mount / unmount never wait for them; a
+            // rebuilt lease is picked up here in the same cycle.
+            ReportUbHealth();
+            // Keep the cadence measured from the start of the cycle: a slow
+            // report must not push the next keepalive further out than the
+            // report itself already did (the lease TTL is 10s). A new
+            // registration cuts the wait short so its health key appears
+            // promptly.
+            const auto deadline =
+                cycle_started + std::chrono::seconds(store_lease_interval_sec_);
+            while (store_lease_running_.load() &&
+                   !store_lease_report_requested_.load(
+                       std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
         }
     }
 
@@ -1883,26 +2157,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         std::chrono::steady_clock::time_point start_time =
             std::chrono::steady_clock::now();
         auto result = master_client_.GetReplicaList(object_key);
-        // 松耦合重路由：SLOT_NOT_OWNED 表示本地 slot→submaster 视图过期
-        // （分区已重平衡）。刷新一次路由快照后重试，submaster 经 etcd
-        // 收敛视图。
-        if (!result && result.error() == ErrorCode::SLOT_NOT_OWNED &&
-            !etcd_connstring_.empty()) {
-            LOG(WARNING) << "Query: SLOT_NOT_OWNED for key=" << object_key
-                         << ", refreshing slot routing and retrying once";
-            const auto reroute_start = std::chrono::steady_clock::now();
-            TryLoadRoutingOnce();
-            g_request_timing.query_retry_us +=
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - reroute_start)
-                    .count();
-            ++g_request_timing.query_retry_count;
-            result = master_client_.GetReplicaList(object_key);
-            if (result) {
-                LOG(INFO) << "Query: re-route retry succeeded for key="
-                          << object_key;
-            }
-        }
         if (!result) {
             return tl::unexpected(result.error());
         }
@@ -1940,41 +2194,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             std::chrono::steady_clock::now();
         auto response =
             master_client_.BatchGetReplicaList(object_keys, tenant_id);
-
-        // 松耦合重路由：任一项返回 SLOT_NOT_OWNED 说明视图过期，刷新一次后
-        // 整体重试；读操作幂等，重复查询已成功项无害。
-        if (!etcd_connstring_.empty()) {
-            bool has_slot_not_owned = false;
-            for (const auto& r : response) {
-                if (!r && r.error() == ErrorCode::SLOT_NOT_OWNED) {
-                    has_slot_not_owned = true;
-                    break;
-                }
-            }
-            if (has_slot_not_owned) {
-                LOG(WARNING)
-                    << "BatchQuery: SLOT_NOT_OWNED in batch of "
-                    << object_keys.size()
-                    << " keys, refreshing slot routing and retrying once";
-                // 巨尾归因（一）：路由刷新整窗。正常 0 tick；若 ~4s
-                // 巨尾样本在此段 出现且 avg 达秒级，则尾延迟源于 etcd
-                // 路由全表重载。
-                SpDiag::PerfPoint pt_refresh(
-                    PerfKey::CVM_BATCH_QUERY_ROUTE_REFRESH,
-                    SpDiag::PerfLevel::MODULE);
-                pt_refresh.Start();
-                const auto reroute_start = std::chrono::steady_clock::now();
-                TryLoadRoutingOnce();
-                g_request_timing.query_retry_us +=
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - reroute_start)
-                        .count();
-                ++g_request_timing.query_retry_count;
-                pt_refresh.End(0);
-                response =
-                    master_client_.BatchGetReplicaList(object_keys, tenant_id);
-            }
-        }
 
         // Check if we got the expected number of responses
         if (response.size() != object_keys.size()) {
@@ -3080,9 +3299,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         nof_observe_delay_max_us,
                         timing->complete_to_observe_us);
                     MC_LOG(INFO)
-                        << "breakdown[batch_get_nof_task] trace_id="
-                        << trace_id << " task_index=" << index
-                        << " lane=" << timing->lane
+                        << "breakdown[batch_get_nof_task] trace_id=" << trace_id
+                        << " task_index=" << index << " lane=" << timing->lane
                         << " sub_io_count=" << timing->sub_io_count
                         << " tasks_ahead_at_enqueue="
                         << timing->qos_tasks_ahead_at_enqueue
@@ -3096,16 +3314,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         << " qos_fifo_zero_wait_us="
                         << timing->qos_fifo_zero_wait_us
                         << " qos_fifo_unattributed_us="
-                        << qos_fifo_unattributed_us
-                        << " head_to_submit_us="
+                        << qos_fifo_unattributed_us << " head_to_submit_us="
                         << timing->head_to_first_submit_us
                         << " first_credit_wait_us="
                         << timing->first_credit_wait_us
                         << " submit_credit_wait_us=" << submit_credit_wait_us
-                        << " submit_span_us="
-                        << timing->first_to_last_submit_us
-                        << " drain_us="
-                        << timing->last_submit_to_complete_us
+                        << " submit_span_us=" << timing->first_to_last_submit_us
+                        << " drain_us=" << timing->last_submit_to_complete_us
                         << " first_completion_us="
                         << timing->first_submit_to_first_completion_us
                         << " completion_submit_gap_us="
@@ -3120,8 +3335,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         << " lane_task_seq=" << timing->lane_task_sequence
                         << " lane_completion_seq="
                         << timing->lane_completion_sequence
-                        << " max_subio_us="
-                        << timing->max_sub_io_latency_us
+                        << " max_subio_us=" << timing->max_sub_io_latency_us
                         << " max_subio_idx=" << timing->max_sub_io_index
                         << " max_subio_cid=" << timing->max_sub_io_cid
                         << " max_completion_gap_us="
@@ -3129,8 +3343,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         << " max_poll_return_gap_us="
                         << timing->max_poll_return_gap_us
                         << " poll_calls=" << timing->poll_calls_during_task
-                        << " empty_polls="
-                        << timing->empty_polls_during_task
+                        << " empty_polls=" << timing->empty_polls_during_task
                         << " polled_completions="
                         << timing->polled_completions_during_task;
                     if (timing->total_us > slowest_task_us) {
@@ -3305,8 +3518,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     << " head_to_submit_avg_us="
                     << average(nof_head_to_submit_sum_us)
                     << " head_to_submit_max_us=" << nof_head_to_submit_max_us
-                    << " credit_wait_avg_us="
-                    << average(nof_credit_wait_sum_us)
+                    << " credit_wait_avg_us=" << average(nof_credit_wait_sum_us)
                     << " credit_wait_max_us=" << nof_credit_wait_max_us
                     << " first_credit_wait_avg_us="
                     << average(nof_first_credit_wait_sum_us)
@@ -3320,10 +3532,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     << " qos_queue_max_us=" << nof_qos_queue_max_us
                     << " queue_to_submit_avg_us="
                     << average(nof_queue_to_submit_sum_us)
-                    << " queue_to_submit_max_us="
-                    << nof_queue_to_submit_max_us
-                    << " submit_span_avg_us="
-                    << average(nof_submit_span_sum_us)
+                    << " queue_to_submit_max_us=" << nof_queue_to_submit_max_us
+                    << " submit_span_avg_us=" << average(nof_submit_span_sum_us)
                     << " submit_span_max_us=" << nof_submit_span_max_us
                     << " drain_avg_us=" << average(nof_drain_sum_us)
                     << " drain_max_us=" << nof_drain_max_us
@@ -3342,8 +3552,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     << " completion_span_avg_us="
                     << average(nof_completion_span_sum_us)
                     << " completion_span_max_us=" << nof_completion_span_max_us
-                    << " task_total_avg_us="
-                    << average(nof_task_total_sum_us)
+                    << " task_total_avg_us=" << average(nof_task_total_sum_us)
                     << " task_total_max_us=" << nof_task_total_max_us
                     << " observe_delay_avg_us="
                     << average(nof_observe_delay_sum_us)
@@ -3367,7 +3576,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     << slowest_task_timing.qos_fifo_partial_wait_us
                     << " slowest_qos_fifo_zero_wait_us="
                     << slowest_task_timing.qos_fifo_zero_wait_us
-                    << " slowest_qos_fifo_unattributed_us=" << std::max<int64_t>(
+                    << " slowest_qos_fifo_unattributed_us="
+                    << std::max<int64_t>(
                            0, slowest_task_timing.qos_fifo_wait_us -
                                   slowest_task_timing.qos_fifo_full_wait_us -
                                   slowest_task_timing.qos_fifo_partial_wait_us -
@@ -3386,11 +3596,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     << " slowest_drain_us="
                     << slowest_task_timing.last_submit_to_complete_us
                     << " slowest_first_completion_us="
-                    << slowest_task_timing
-                           .first_submit_to_first_completion_us
+                    << slowest_task_timing.first_submit_to_first_completion_us
                     << " slowest_completion_submit_gap_us="
-                    << slowest_task_timing
-                           .first_completion_minus_last_submit_us
+                    << slowest_task_timing.first_completion_minus_last_submit_us
                     << " slowest_completion_span_us="
                     << slowest_task_timing.first_completion_to_complete_us
                     << " slowest_observe_delay_us="
@@ -3493,8 +3701,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return std::chrono::duration_cast<std::chrono::microseconds>(d)
                 .count();
         };
-            breakdown_log ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
+        breakdown_log ? std::chrono::steady_clock::now()
+                      : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
         auto prepare_end = breakdown_start;
         auto put_start_end = breakdown_start;
@@ -3516,8 +3724,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             object_checksum = *checksum_result;
         }
         checksum_end = std::chrono::steady_clock::now();
-        g_request_timing.checksum_us =
-            stash_us(checksum_end - breakdown_start);
+        g_request_timing.checksum_us = stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3535,8 +3742,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             hot_cache_->RemoveHotKey(key);
         }
         prepare_end = std::chrono::steady_clock::now();
-        g_request_timing.prepare_us =
-            stash_us(prepare_end - checksum_end);
+        g_request_timing.prepare_us = stash_us(prepare_end - checksum_end);
 
         // Start put operation
         SpDiag::PerfPoint pt_start(PerfKey::PUT_SINGLE_PUT_START,
@@ -3553,8 +3759,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         }
         pt_start.End(start_result ? 0 : -1);
         put_start_end = std::chrono::steady_clock::now();
-        g_request_timing.put_start_us =
-            stash_us(put_start_end - prepare_end);
+        g_request_timing.put_start_us = stash_us(put_start_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
@@ -3661,8 +3866,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             metrics_->transfer_metric.put_latency_us.observe(us_put);
         }
         transfer_end = std::chrono::steady_clock::now();
-        g_request_timing.transfer_us =
-            stash_us(transfer_end - put_start_end);
+        g_request_timing.transfer_us = stash_us(transfer_end - put_start_end);
 
         // 方案二被动层：上报坏端点（不改变写语义——FLEXIBLE 部分成功仍成功）。
         // 放在 put_latency 指标采集之后，避免上报 RPC 耗时污染写延迟统计。
@@ -3687,8 +3891,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
         }
         put_end_end = std::chrono::steady_clock::now();
-        g_request_timing.put_end_us =
-            stash_us(put_end_end - transfer_end);
+        g_request_timing.put_end_us = stash_us(put_end_end - transfer_end);
 
         if (finalize_decision.revoke_type.has_value()) {
             SpDiag::PerfPoint pt_revoke(PerfKey::PUT_SINGLE_PUT_REVOKE,
@@ -3704,8 +3907,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
         }
         revoke_end = std::chrono::steady_clock::now();
-        g_request_timing.revoke_us =
-            stash_us(revoke_end - put_end_end);
+        g_request_timing.revoke_us = stash_us(revoke_end - put_end_end);
 
         if (!finalize_decision.success) {
             pt_full.End(-1);
@@ -3813,8 +4015,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             return std::chrono::duration_cast<std::chrono::microseconds>(d)
                 .count();
         };
-            breakdown_log ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
+        breakdown_log ? std::chrono::steady_clock::now()
+                      : std::chrono::steady_clock::time_point{};
         auto checksum_end = breakdown_start;
         auto prepare_end = breakdown_start;
         auto query_end = breakdown_start;
@@ -3832,8 +4034,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             object_checksum = *checksum_result;
         }
         checksum_end = std::chrono::steady_clock::now();
-        g_request_timing.checksum_us =
-            stash_us(checksum_end - breakdown_start);
+        g_request_timing.checksum_us = stash_us(checksum_end - breakdown_start);
 
         // Prepare slice lengths
         std::vector<size_t> slice_lengths;
@@ -3851,8 +4052,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             hot_cache_->RemoveHotKey(key);
         }
         prepare_end = std::chrono::steady_clock::now();
-        g_request_timing.prepare_us =
-            stash_us(prepare_end - checksum_end);
+        g_request_timing.prepare_us = stash_us(prepare_end - checksum_end);
 
         // Start upsert operation
         SpDiag::PerfPoint pt_query(PerfKey::UPSERT_FROM_INTERNAL_QUERY,
@@ -3864,8 +4064,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             pt_query.End(start_result ? 0 : -1);
         }
         query_end = std::chrono::steady_clock::now();
-        g_request_timing.query_us =
-            stash_us(query_end - prepare_end);
+        g_request_timing.query_us = stash_us(query_end - prepare_end);
         if (!start_result) {
             ErrorCode err = start_result.error();
             if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -3958,8 +4157,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             metrics_->transfer_metric.put_latency_us.observe(us);
         }
         transfer_end = std::chrono::steady_clock::now();
-        g_request_timing.transfer_us =
-            stash_us(transfer_end - query_end);
+        g_request_timing.transfer_us = stash_us(transfer_end - query_end);
 
         ReportFailedEndpointsToMasters(failed_endpoints);
         const auto finalize_decision =
@@ -3987,8 +4185,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
         }
 
         finalize_end = std::chrono::steady_clock::now();
-        g_request_timing.finalize_us =
-            stash_us(finalize_end - transfer_end);
+        g_request_timing.finalize_us = stash_us(finalize_end - transfer_end);
         // Success-side invalidation: a concurrent read between the pre-upsert
         // RemoveHotKey() and UpsertEnd could have read the old value and
         // submitted an async hot-cache fill with a still-valid token.
@@ -6045,23 +6242,23 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 // repeated psegment names must not repeat the whole endpoint.
                 for (const auto& buffer : buffers) {
                     if (buffer.length < kWarmupBufSize) {
-                        LOG(WARNING) << "warmup: empty remote buffer for '"
-                                     << segment_name << "', addr="
-                                     << buffer.addr;
+                        LOG(WARNING)
+                            << "warmup: empty remote buffer for '"
+                            << segment_name << "', addr=" << buffer.addr;
                         ++failure_count;
                         continue;
                     }
-                    const bool ok = submit_read_and_wait(
-                        target_id, buffer.addr, segment_name);
+                    const bool ok = submit_read_and_wait(target_id, buffer.addr,
+                                                         segment_name);
                     if (ok) {
                         ++success_count;
                     } else {
                         ++failure_count;
                     }
-                    LOG(INFO) << "warmup: endpoint='" << segment_name
-                              << "' remote_addr=" << buffer.addr
-                              << " location=" << buffer.location
-                              << " read_ok=" << ok;
+                    LOG(INFO)
+                        << "warmup: endpoint='" << segment_name
+                        << "' remote_addr=" << buffer.addr
+                        << " location=" << buffer.location << " read_ok=" << ok;
                 }
             }
 
@@ -6069,11 +6266,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             LOG(INFO) << "warmup: completed, " << success_count << "/"
                       << remote_buffer_count
                       << " remote buffers processed (registered="
-                      << segments.size() << ", unique_endpoints="
-                      << endpoints.size()
+                      << segments.size()
+                      << ", unique_endpoints=" << endpoints.size()
                       << ", endpoint_failures=" << endpoint_failure_count
-                      << ", local_skipped="
-                      << local_segment_count << ")";
+                      << ", local_skipped=" << local_segment_count << ")";
             if (failure_count != 0 || endpoint_failure_count != 0) {
                 return tl::unexpected(ErrorCode::TRANSFER_FAIL);
             }
@@ -6161,7 +6357,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 // engine, we can continue
             }
 
-            mounted_segments_.erase(it);
+            const auto endpoint = it->second.te_endpoint;
+            {
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
+                mounted_segments_.erase(it);
+            }
+            ReleaseStoreRegistrationIfUnused(endpoint);
             return {};
         }
 
@@ -6248,6 +6449,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     segment.te_endpoint = local_hostname_;
                 }
 
+                const auto store_registration =
+                    EnsureStoreRegistration(segment.te_endpoint);
+                if (store_registration != ErrorCode::OK) {
+                    (void)transfer_engine_->unregisterLocalMemory(
+                        const_cast<void*>(buffer));
+                    return tl::unexpected(store_registration);
+                }
+
                 // Only CPU memory on classic RDMA owners enables gather.
                 // Service setup failure leaves the existing direct path available.
                 if (SupportsGatherRead() && protocol == "rdma" &&
@@ -6306,6 +6515,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         LOG(ERROR)
                             << "mount_segment_to_all_submasters_failed base="
                             << buffer << " size=" << size;
+                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
                         return tl::unexpected(ErrorCode::RPC_FAIL);
                     }
                 } else {
@@ -6318,11 +6528,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         LOG(ERROR)
                             << "mount_segment_to_master_failed base=" << buffer
                             << " size=" << size << ", error=" << err;
+                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
                         return tl::unexpected(err);
                     }
                 }
 
                 segment_id = segment.id;
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
                 mounted_segments_[segment_id] = segment;
             }
 
@@ -6385,7 +6597,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 graceful_unmount_cleanup_callbacks_[segment->first] =
                     std::move(cleanup_callback);
             }
-            mounted_segments_.erase(segment);
+            {
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
+                mounted_segments_.erase(segment);
+            }
             StartGracefulUnmountTimer(segment_id, grace_period_ms);
             return {};
         }
@@ -7624,13 +7839,13 @@ ErrorCode Client::TransferData(
     const bool is_read = (op_code == TransferRequest::READ);
     const bool is_vsegment = replica_descriptor.is_vsegment_replica();
     SpDiag::PerfPoint pt_full(is_read ? PerfKey::GET_SINGLE_TRANSFER_FULL
-                                     : PerfKey::PUT_SINGLE_TRANSFER_FULL,
+                                      : PerfKey::PUT_SINGLE_TRANSFER_FULL,
                               SpDiag::PerfLevel::KEY_MODULE);
     SpDiag::PerfPoint pt_submit(is_read ? PerfKey::GET_SINGLE_TRANSFER_SUBMIT
-                                       : PerfKey::PUT_SINGLE_TRANSFER_SUBMIT,
+                                        : PerfKey::PUT_SINGLE_TRANSFER_SUBMIT,
                                 SpDiag::PerfLevel::MODULE);
     SpDiag::PerfPoint pt_wait(is_read ? PerfKey::GET_SINGLE_TRANSFER_WAIT
-                                     : PerfKey::PUT_SINGLE_TRANSFER_WAIT,
+                                      : PerfKey::PUT_SINGLE_TRANSFER_WAIT,
                               SpDiag::PerfLevel::MODULE);
     SpDiag::PerfPoint pt_vsegment_wait(
         is_read ? PerfKey::VSEGMENT_READ_WAIT : PerfKey::VSEGMENT_WRITE_WAIT,
@@ -7647,7 +7862,8 @@ ErrorCode Client::TransferData(
                 {reinterpret_cast<uint64_t>(slice.ptr), slice.size});
         }
         auto plan = vsegment_transfer_planner_->Plan(
-            replica_descriptor.get_vsegment_descriptor(), client_slices, layouts);
+            replica_descriptor.get_vsegment_descriptor(), client_slices,
+            layouts);
         if (!plan) return plan.error;
         for (const auto& request : plan.requests) endpoints.push_back(request.endpoint);
         SpDiag::PerfPoint pt_vsegment_submit(
@@ -7674,11 +7890,10 @@ ErrorCode Client::TransferData(
     // still emit at the real layer, so never publish a garbage value.
     const auto submit_end = std::chrono::steady_clock::now();
     g_request_timing.read_submit_us =
-        breakdown_log
-            ? std::chrono::duration_cast<std::chrono::microseconds>(
-                  submit_end - transfer_start)
-                  .count()
-            : 0;
+        breakdown_log ? std::chrono::duration_cast<std::chrono::microseconds>(
+                            submit_end - transfer_start)
+                            .count()
+                      : 0;
     const TransferStrategy strategy = future->strategy();
     VLOG(1) << "Using transfer strategy: " << strategy;
 
@@ -7719,8 +7934,7 @@ ErrorCode Client::TransferData(
         };
         // Inner-layer detail; the outer breakdown[op] tree is the primary
         // per-request record, so keep this at debug level.
-        VLOG(1) << "breakdown[transfer_data] trace_id=" << trace_id
-                << " op="
+        VLOG(1) << "breakdown[transfer_data] trace_id=" << trace_id << " op="
                 << (op_code == TransferRequest::WRITE ? "write" : "read")
                 << " replica=" << replica_kind << " strategy=" << strategy
                 << " slices=" << slices.size() << " bytes=" << bytes
@@ -8665,25 +8879,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         return;
                     }
 
-                    std::vector<cvm::MasterRegistration> masters;
-                    ViewVersionId version = 0;
-                    ErrorCode err = cvm::EtcdViewStore::LoadAllMasters(
-                        cvm_cluster_namespace_, masters, version);
-                    if (err != ErrorCode::OK) {
-                        LOG(WARNING) << "RefreshSubmasterAddresses: "
-                                        "LoadAllMasters failed: "
-                                     << err;
-                        return;
-                    }
-
-                    std::vector<std::string> new_addresses;
-                    for (const auto& reg : masters) {
-                        if (reg.role == static_cast<int32_t>(
-                                            cvm::MasterRole::kPrimary) &&
-                            !reg.address.empty()) {
-                            new_addresses.push_back(reg.address);
-                        }
-                    }
+                    auto new_addresses = master_client_.GetSubmasterAddresses();
                     std::sort(new_addresses.begin(), new_addresses.end());
                     // 去重：与 ConnectToCvmSubmasters 保持一致，避免重复
                     // primary 注册导致 全量 mount 对同一 submaster 重复调用。
@@ -8691,6 +8887,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         std::unique(new_addresses.begin(), new_addresses.end()),
                         new_addresses.end());
 
+                    // 若路由表暂无可用地址，保留已挂载地址。
                     // 若本轮扫描为空（etcd 抖动或所有 primary
                     // 异常），保持现有地址列表不变
                     // （sticky），避免短暂异常清空地址列表导致心跳与全量 mount
@@ -9116,18 +9313,13 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                     if (replica_list.empty()) {
                         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                     }
-                    if (mounted_segments_.empty() || replica_list.size() == 1) {
+                    if (replica_list.size() == 1) {
                         return replica_list[0];
                     }
 
-                    std::unordered_set<std::string> local_endpoints;
-                    {
-                        std::lock_guard<std::mutex> lock(
-                            mounted_segments_mutex_);
-                        for (const auto& [segment_id, segment] :
-                             mounted_segments_) {
-                            local_endpoints.insert(segment.te_endpoint);
-                        }
+                    const auto local_endpoints = GetLocalEndpoints();
+                    if (local_endpoints.empty()) {
+                        return replica_list[0];
                     }
 
                     // Prefer local MEMORY replicas first
@@ -9329,7 +9521,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                     // client's mounted segments by segment name or TE endpoint
                     // (e.g. when the writer published the segment under a name
                     // different from local_hostname_).
-                    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+                    std::lock_guard lock(mounted_segments_view_mutex_);
                     for (const auto& [segment_id, segment] :
                          mounted_segments_) {
                         if (replica_transfer_endpoint == segment.name ||

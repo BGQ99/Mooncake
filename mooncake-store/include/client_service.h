@@ -81,10 +81,40 @@ class QueryResult {
     }
 };
 
+class UbHealthReporter;
+
+// Store lease loop period: one cycle is a lease keepalive plus a UB health
+// report. Default 3s (unchanged production behavior), clamped to [1, 5]:
+//   - below 1s buys no latency (the watcher's down event already takes ~0.5s)
+//     while etcd write pressure grows linearly;
+//   - above 5s leaves fewer than two keepalive chances inside the 10s TTL.
+// Read once per process from MC_STORE_LEASE_INTERVAL_SEC. Exposed for tests.
+inline constexpr int kDefaultStoreLeaseIntervalSec = 3;
+inline constexpr int kMinStoreLeaseIntervalSec = 1;
+inline constexpr int kMaxStoreLeaseIntervalSec = 5;
+
+// Resolves the period from the environment: an unset variable keeps the
+// default, an integer outside [1, 5] is clamped, and anything that is not an
+// integer (including an empty value) falls back to the default. Every
+// adjustment logs a WARNING and never fails startup.
+int ResolveStoreLeaseIntervalSec();
+
+// gflag -> environment bridge for standalone processes: writes `value` into
+// `env_name` only when `flag_name` was set explicitly on the command line, so
+// an operator's environment variable is never overridden by a flag default.
+void ApplyFlagEnvIfExplicitlySet(const char* flag_name, const char* env_name,
+                                 const std::string& value);
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
+namespace st {
+struct SubmasterRouteWatchAccess;
+}
+
 class Client {
+    friend struct st::SubmasterRouteWatchAccess;
+
    public:
     virtual ~Client();
 
@@ -129,6 +159,12 @@ class Client {
     void SetReadReplicaValidator(ReadReplicaValidator validator) {
         read_replica_validator_ = std::move(validator);
     }
+
+    // Installs the UB port health reporter (src/ub/ub_health_reporter.h). The
+    // owner of the UB port watcher calls this once; from then on the store
+    // lease loop publishes one health key per registered endpoint. Passing
+    // nullptr stops reporting (see store-ub-health-isolation-design.md §3).
+    void SetUbHealthReporter(std::shared_ptr<UbHealthReporter> reporter);
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -1049,7 +1085,7 @@ class Client {
         const std::vector<Replica::Descriptor>& replica_list);
 
     std::unordered_set<std::string> GetLocalEndpoints() const {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        std::lock_guard<std::mutex> lock(mounted_segments_view_mutex_);
         std::unordered_set<std::string> endpoints;
         for (const auto& [segment_id, segment] : mounted_segments_) {
             endpoints.insert(segment.te_endpoint);
@@ -1399,8 +1435,11 @@ class Client {
     // (notably a striped vsegment) before writing ordinary target replicas.
     std::shared_ptr<ClientBufferAllocator> replica_transfer_staging_allocator_;
 
-    // Mutex to protect mounted_segments_
+    // Serializes mount, remount and unmount, including their RPCs.
     mutable std::mutex mounted_segments_mutex_;
+    // Replica selection only takes this mutex. Writers take it while holding
+    // mounted_segments_mutex_ and only for in-memory updates of the map.
+    mutable std::mutex mounted_segments_view_mutex_;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
 
     // Segments in graceful unmount: readable by remote peers, not allocatable
@@ -1461,7 +1500,7 @@ class Client {
     // load; reused by the periodic routing refresh loop.
     std::string cluster_id_;
     // CVM multi-submaster mode: set when the client bootstraps from the
-    // /cvm/<ns>/masters/ registry (no single-leader master_view in etcd).
+    // /cvm/<ns>/submaster_route_table (no single-leader master_view in etcd).
     // Empty in single-leader HA mode and direct mode. Also drives the
     // ping-failure re-discovery path.
     std::string cvm_cluster_namespace_;
@@ -1483,10 +1522,28 @@ class Client {
     std::mutex routing_load_mutex_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread routing_refresh_thread_;
-    std::atomic<bool> routing_refresh_running_{false};
+    std::mutex route_watch_mutex_;
+    std::condition_variable route_watch_cv_;
+    std::thread route_watch_thread_;
+    bool route_watch_running_{false};
     std::thread storage_heartbeat_thread_;
     std::atomic<bool> storage_heartbeat_running_{false};
+    std::mutex store_lease_mutex_;
+    EtcdLeaseId store_lease_id_{0};
+    std::string store_lease_namespace_;
+    std::set<std::string> store_registered_endpoints_;
+    std::set<std::string> store_registration_cleanup_pending_;
+    std::thread store_lease_thread_;
+    std::atomic<bool> store_lease_running_{false};
+    // Set by a new registration to ask the lease loop for a prompt UB health
+    // report; the loop cuts its wait short when it is set.
+    std::atomic<bool> store_lease_report_requested_{false};
+    // Store lease loop period in seconds, resolved once at construction from
+    // MC_STORE_LEASE_INTERVAL_SEC (default 3, clamped to [1, 5]).
+    int store_lease_interval_sec_{kDefaultStoreLeaseIntervalSec};
+    // UB port health reporter; null when no watcher was installed or after
+    // teardown. Only touched under store_lease_mutex_.
+    std::shared_ptr<UbHealthReporter> ub_health_reporter_;
     std::thread task_poll_thread_;
     std::atomic<bool> task_poll_running_{false};
     std::atomic<bool> last_ping_success_{false};
@@ -1495,20 +1552,26 @@ class Client {
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     // CVM multi-submaster bootstrap/failover: connect the etcd store client,
-    // discover the cluster namespace from /cvm/<ns>/masters/, and connect to
-    // the first live primary submaster (first-registered first, matching the
-    // CvmController ranking). On success sets cvm_cluster_namespace_.
+    // discover namespaces from registration leaves or the route key, and
+    // connect using a complete published table. Sets cvm_cluster_namespace_.
     ErrorCode ConnectToCvmSubmasters(const std::string& etcd_endpoints);
     void LoadPartitionRouting();
     void TryLoadRoutingOnce();
-    void RoutingRefreshThreadMain();
+    void RouteWatchLoop();
     void LeaderMonitorThreadMain();
     void StorageHeartbeatThreadMain();
+    ErrorCode EnsureStoreRegistration(const std::string& endpoint);
+    void ReleaseStoreRegistrationIfUnused(const std::string& endpoint);
+    void StoreLeaseThreadMain();
+    // Publishes one UB health key per registered endpoint. Copies its inputs
+    // under store_lease_mutex_ and does the etcd writes outside it, so mount /
+    // unmount are never blocked by health reporting. Lease thread only.
+    void ReportUbHealth();
     // CVM 多 submaster：向所有 primary submaster 定向 Ping（不切换当前连接），
     // 各 submaster 收到 ping 后会保活该 client；返回 NEED_REMOUNT 的 submaster
     // 会被重新 mount（重新注册 segment）。单 submaster 失败不影响其他。
     void HeartbeatAllSubmasters();
-    // CVM 多 submaster：重新扫描 /cvm/<ns>/masters/ 注册表，更新已发现的
+    // CVM 多 submaster：重新扫描 /cvm/<ns>/submasters/ 注册表，更新已发现的
     // primary 地址列表；对新增的 submaster 全量 mount 所有本地 segment，使
     // 新加入的 submaster 也具备给本 client 分配副本的能力。由路由刷新线程
     // 周期调用。
