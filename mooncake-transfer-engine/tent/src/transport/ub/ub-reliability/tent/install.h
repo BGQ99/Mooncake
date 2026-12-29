@@ -45,8 +45,9 @@ struct EidScope {
     std::string key;
     bool trusted{};
 };
-EidScope eidScopeForEid(const std::string& eid);
-bool sameEidScope(const std::string& a, const std::string& b);
+EidScope eidScopeForEid(const std::string& eid, bool only_parallel = true);
+bool sameEidScope(const std::string& a, const std::string& b,
+                  bool only_parallel = true);
 
 // Host-only deployment inputs. The device never reads Config or JSON.
 struct InstallPlan {
@@ -54,7 +55,8 @@ struct InstallPlan {
     uint32_t members{6}, eids_per_device{1}, interval_ms{1000},
         timeout_ms{1000}, backoff_ms{30000}, refill_ms{50}, retire_interval{8};
     uint32_t max_targets{8}, max_jettys{}, replacement_reserve{2};
-    bool require_scope{true}, declared_scope{true}, claim{true};
+    bool require_scope{true}, declared_scope{true}, only_parallel{true},
+        claim{true};
     uint32_t credit_reserve{16}, probe_depth{64}, quarantine_budget{64},
         tombstone_budget{1024}, refresh_ms{30000}, retry_ms{1000};
     uint32_t handshake_threads{2}, handshake_timeout_ms{2000},

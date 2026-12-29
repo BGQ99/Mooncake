@@ -190,6 +190,7 @@ Status ReliabilityBinding::install(const Config& config, UbParams& params,
     ub_reliability::Options options;
     options.pool_enabled = plan.pool;
     options.require_same_eid_scope = plan.require_scope;
+    options.only_parallel = plan.only_parallel;
     options.native_descriptors = true;
     options.jfc_reserve = plan.pool ? plan.credit_reserve : 0;
     options.probe_depth = plan.probe_depth;

@@ -323,9 +323,10 @@ class Adapter final : public ub::UrmaAdapter {
                                            std::end(eid.raw),
                                            [](auto b) { return b != 0; });
                     };
+                    const uint8_t mask = options_.only_parallel ? 0xff : 0x0f;
                     if (known(l) && known(r.eid) &&
                         (std::memcmp(l.raw, r.eid.raw, 4) ||
-                         l.raw[5] != r.eid.raw[5]))
+                         (l.raw[5] & mask) != (r.eid.raw[5] & mask)))
                         continue;
                     // Without an EID key preserve the ordered native mapping.
                     if (!known(l) && !known(r.eid) && (j || i >= remote.size()))

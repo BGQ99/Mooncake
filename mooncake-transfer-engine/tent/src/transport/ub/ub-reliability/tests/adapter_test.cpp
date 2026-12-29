@@ -401,17 +401,25 @@ TEST(PhysicalRouting, PairsJettyAndSegmentByEidNotOrdinal) {
     struct Case {
         std::vector<uint16_t> local, remote;
         bool require_scope, allowed;
+        bool only_parallel{true};
     };
     for (const auto& c :
          std::vector<Case>{{{0x3f}, {0x3e}, true, false},
                            {{0x3f}, {0x3e}, false, true},
+                           {{0x3f}, {0x4f}, true, false},
+                           {{0x3f}, {0x4f}, true, true, false},
+                           {{0x3f}, {0x4e}, true, false, false},
+                           {{0x3f, 0x3e}, {0xab4e, 0xcd4f}, true, true, false},
                            {{0x3f, 0x3e}, {0xab3e, 0xcd3f}, true, true},
                            {{0x3f, 0x3e}, {0x3e}, true, true},
                            {{0x3e}, {0x3f, 0x3e}, true, true}}) {
         ASSERT_EQ(fake::state.live, 0);
         fake::state = {};
         PeerSide a, b;
-        ASSERT_NO_FATAL_FAILURE(a.open(c.local, c.require_scope));
+        ub_reliability::Options options;
+        options.only_parallel = c.only_parallel;
+        ASSERT_NO_FATAL_FAILURE(
+            a.open(c.local, c.require_scope, true, options));
         ASSERT_NO_FATAL_FAILURE(b.open(c.remote));
         auto& api = *a.adapter;
         a.bound = api.bindJetty(a.jetty, b.info).ok();
@@ -436,7 +444,8 @@ TEST(PhysicalRouting, PairsJettyAndSegmentByEidNotOrdinal) {
             const auto& dst = call.tx.rw.dst.sge->tseg->seg.ubva.eid;
             EXPECT_EQ(call.tx.tjetty->id.eid.raw[15], dst.raw[15]);
             if (c.require_scope) {
-                EXPECT_EQ(dst.raw[5], c.local.at(call.rail - 1) & 0xff);
+                const auto mask = c.only_parallel ? 0xff : 0x0f;
+                EXPECT_EQ(dst.raw[5] & mask, c.local.at(call.rail - 1) & mask);
             }
             fake::state.finish(n, 32);
             std::vector<Completion> out;

@@ -42,6 +42,7 @@ enable both capabilities on physical RM ports, configure both peers with
       "enable": true,
       "trans_mode": "rm",
       "jetty_pool": {"enable": true},
+      "auto_import": {"eids_per_device": 1, "only_parallel": true},
       "probe": {"enabled": true}
     }
   }
@@ -64,6 +65,14 @@ For probe-only installs, use `device_filter` or declared physical ports when
 the default would pick bonding. Declared adjacency requires probing.
 The adapter uses standalone probes with a dedicated JFC. Unsupported
 provider and JFC combinations fail installation.
+
+When EID scope filtering is enabled, the first two groups must match.
+`transports/ub/auto_import/only_parallel` selects how many trailing hex digits
+of the third group must also match. With `true` (the default), both digits
+must match. With `false`, only the last digit must match. For example,
+`fe80:1234:003f:…` and `fe80:1234:004f:…` match only with `false`.
+The rule applies to automatic Jetty and segment pairing and to scope checks
+on declared probe links. It does not add links to an explicit adjacency list.
 
 [Installation](tent/install.cpp) keeps the physical contexts alive and exposes
 one logical NIC at the first selected topology entry. Both peers need

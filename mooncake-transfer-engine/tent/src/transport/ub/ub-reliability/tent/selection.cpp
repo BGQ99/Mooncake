@@ -122,14 +122,18 @@ std::string normalizeEid(std::string eid) {
 
 }  // namespace
 
-// The third group encodes the scope in its low byte.
-EidScope eidScopeForEid(const std::string& eid) {
+// Keep the first two groups and the selected suffix of the third group.
+EidScope eidScopeForEid(const std::string& eid, bool only_parallel) {
     if (!canonical(eid)) return {};
-    return {normalizeEid(eid.substr(0, 10) + eid.substr(12, 2)), true};
+    const size_t digits = only_parallel ? 2 : 1;
+    return {normalizeEid(eid.substr(0, 10) + eid.substr(14 - digits, digits)),
+            true};
 }
 
-bool sameEidScope(const std::string& a, const std::string& b) {
-    const auto left = eidScopeForEid(a), right = eidScopeForEid(b);
+bool sameEidScope(const std::string& a, const std::string& b,
+                  bool only_parallel) {
+    const auto left = eidScopeForEid(a, only_parallel);
+    const auto right = eidScopeForEid(b, only_parallel);
     return !left.trusted || !right.trusted || left.key == right.key;
 }
 
@@ -287,8 +291,9 @@ Status settings(const Json& cfg, const UbParams& params, InstallPlan& p) {
         for (auto& name : p.probe_filter)
             if (name.empty()) return invalid("empty probe/device_filter entry");
     }
-    CHECK_STATUS(number(cfg.value("auto_import", Json::object()),
-                        "eids_per_device", p.eids_per_device));
+    const auto auto_import = cfg.value("auto_import", Json::object());
+    CHECK_STATUS(number(auto_import, "eids_per_device", p.eids_per_device));
+    p.only_parallel = auto_import.value("only_parallel", true);
     p.require_scope = cfg.value("require_same_eid_scope", true);
     p.declared_scope = probe.value("adjacency_policy", Json::object())
                            .value("require_same_eid_scope", true);
@@ -483,7 +488,7 @@ Status selectPorts(const Json& cfg, const UbParams& params,
             if (p.declared_scope) {
                 const auto local = normalizeEid(found->eid);
                 for (const auto& remote : port.remote_eids)
-                    if (!sameEidScope(local, remote))
+                    if (!sameEidScope(local, remote, p.only_parallel))
                         return invalid("probe/adjacency crosses EID scope: " +
                                        port.bind + " -> " + remote);
             }

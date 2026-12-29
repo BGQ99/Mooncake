@@ -429,7 +429,7 @@ TEST_F(Selection, ImportLimitPrecedesActiveAndFilterChecks) {
     EXPECT_EQ(plan.selected.front().eid_index, 72u);
 }
 
-TEST_F(Selection, DeclaredScopeMatchesTwoGroupsAndLowByteOfThird) {
+TEST_F(Selection, DeclaredScopeMatchesTwoGroupsAndConfiguredSuffix) {
     auto cfg = engineConfig(true, true);
     ASSERT_TRUE(select(*cfg).ok());
     devices = {plan.selected.front()};
@@ -441,13 +441,24 @@ TEST_F(Selection, DeclaredScopeMatchesTwoGroupsAndLowByteOfThird) {
                                             std::to_string(d.eid_index)}}}));
     cfg->set("transports/ub/probe/adjacency",
              Json::parse(R"({"p":{"l":["r"]}})"));
-    for (const std::string prefix : {"FE80:1234:ab3F", "fe80:1234:003e",
-                                     "fe81:1234:003f", "fe80:1235:003f"}) {
+    auto accepts = [&](const std::string& prefix) {
         cfg->set(
             "transports/ub/probe/peers/p/ports",
             Json::array({Json{{"id", "r"},
                               {"eid", prefix + ":0000:0000:0000:0000:0002"}}}));
-        EXPECT_EQ(select(*cfg).ok(), prefix == "FE80:1234:ab3F") << prefix;
+        return select(*cfg).ok();
+    };
+    EXPECT_FALSE(accepts("fe80:1234:004f"));  // Default matches both digits.
+    cfg->set("transports/ub/auto_import/eids_per_device", 2);
+    for (bool only_parallel : {false, true}) {
+        SCOPED_TRACE(only_parallel);
+        cfg->set("transports/ub/auto_import/only_parallel", only_parallel);
+        ASSERT_TRUE(accepts("FE80:1234:ab3F"));
+        EXPECT_EQ(plan.eids_per_device, 2u);
+        EXPECT_EQ(accepts("fe80:1234:004f"), !only_parallel);
+        EXPECT_FALSE(accepts("fe80:1234:003e"));
+        EXPECT_FALSE(accepts("fe81:1234:003f"));
+        EXPECT_FALSE(accepts("fe80:1235:003f"));
     }
     cfg->set("transports/ub/probe/adjacency_policy/require_same_eid_scope",
              false);
@@ -1073,6 +1084,7 @@ TEST_F(Selection, RejectsWrongJsonTypesWithoutReplacingTheActivePlan) {
                              "probe/test/apply_health",
                              "probe/enforce_adjacency",
                              "probe/device_filter",
+                             "auto_import/only_parallel",
                              "require_same_eid_scope",
                              "probe/adjacency_policy/require_same_eid_scope",
                              "jetty_pool/claim/enabled",
@@ -1081,6 +1093,8 @@ TEST_F(Selection, RejectsWrongJsonTypesWithoutReplacingTheActivePlan) {
                              "probe/jfc_mode",
                              "probe/handshake/require_peer_ports"})
         reject(name, Json::object());
+    reject("auto_import/only_parallel", "false");
+    reject("auto_import/only_parallel", 0);
     const auto& port = initial.front();
     Json identity = {{"native_device_name", port.native_device_name},
                      {"native_device_path", port.native_device_path},

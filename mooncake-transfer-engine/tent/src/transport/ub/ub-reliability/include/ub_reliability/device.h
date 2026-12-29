@@ -60,6 +60,8 @@ struct Options {
     bool require_same_eid_scope{true};
     bool native_descriptors{};
     bool require_peer_ports{};
+    // Match two trailing hex digits of the third EID group, or one if false.
+    bool only_parallel{true};
     uint32_t peer_budget{4}, post_rejection_cap{8};
     bool background_maintenance{};
     bool claim{true};
