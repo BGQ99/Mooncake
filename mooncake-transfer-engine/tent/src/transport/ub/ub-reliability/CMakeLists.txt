@@ -29,6 +29,7 @@ if(UB_RELIABILITY_DEVICE)
   endif()
   add_library(ub_reliability_device STATIC src/device.cpp src/resources.cpp
                                            src/probe.cpp)
+  set_target_properties(ub_reliability_device PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_link_libraries(ub_reliability_device PUBLIC ub_reliability_portable)
   target_include_directories(ub_reliability_device SYSTEM
                              PUBLIC ${UB_RELIABILITY_URMA_INCLUDE})
