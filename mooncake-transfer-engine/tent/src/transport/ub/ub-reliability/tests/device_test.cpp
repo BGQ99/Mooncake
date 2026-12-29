@@ -119,6 +119,88 @@ struct Fixture {
     ~Fixture() { CHECK(d->close() == 0 && !state.live); }
 };
 
+void testSoftwareOrderedMessages() {
+    {
+        Fixture legacy;
+        legacy.send.opcode = URMA_OPC_SEND_IMM;
+        CHECK(!legacy.post());
+        CHECK(state.calls.back().jetty->jetty_id.id ==
+              legacy.d->jettyIds().front().id);
+        state.finish(0, 48);
+        CHECK(legacy.poll() == 1);
+    }
+    Options opts;
+    opts.software_ordered_send_imm = opts.collect_send_stats = true;
+    CHECK(!Device::create(rails(), opts));  // no implicit multi-rail routing
+    auto paths = rails();
+    paths.resize(1);
+    paths[0].jfc.depth = 16;
+    Fixture f(0, 2, paths, false, true, false, 0, opts);
+    const auto anchor = f.d->jettyIds().front().id;
+    CHECK(!f.d->postJfrWr(&f.recv, &f.bad_rx));
+    f.send.opcode = URMA_OPC_SEND_IMM;
+    f.send.send.imm_data = 1;
+    f.send.user_ctx = 11;
+    CHECK(!f.post());
+    CHECK(!f.d->postJfrWr(&f.recv, &f.bad_rx));
+    f.send.send.imm_data = 2;
+    f.send.user_ctx = 12;
+    CHECK(!f.post());
+    CHECK(state.calls[1].jetty != state.calls[3].jetty);
+    for (auto i : {1, 3}) {
+        const auto& c = state.calls[i];
+        CHECK(c.jetty->jetty_id.id != anchor);
+        CHECK(c.tx.tjetty == state.calls[1].tx.tjetty);
+        CHECK(c.tx.send.imm_data == (i == 1 ? 1 : 2));
+        CHECK(c.tx.send.src.sge[0].tseg != f.local);
+    }
+    CHECK(f.post() == EAGAIN && f.bad == &f.send);
+    state.finish(3, 48);
+    CHECK(f.poll() == 0);
+    state.finish(1, 48);
+    CHECK(f.poll() == 2 && f.out[0].user_ctx == 11 && f.out[1].user_ctx == 12);
+    state.finish(0, 16);
+    state.finish(2, 16);
+    CHECK(f.poll() == 2);
+    f.send.flag.bs.fence = 1;
+    CHECK(!f.post() && state.calls.back().jetty->jetty_id.id == anchor);
+    f.send.flag.bs.fence = 0;
+    CHECK(f.post() == EAGAIN);
+    state.finish(4, 48);
+    CHECK(f.poll() == 1);
+    f.send.send.src = {};
+    state.reject = EAGAIN;
+    CHECK(f.post() == EAGAIN && f.bad == &f.send);
+    CHECK(!f.post());
+    state.finish(6);
+    CHECK(f.poll() == 1 && !f.out[0].completion_len);
+    auto stats = f.d->sendPoolStats();
+    CHECK(stats.submitted == 3 && stats.peak == 2 && stats.pressure == 1);
+    CHECK(stats.by_slot[1] && stats.by_slot[2] && stats.leases == stats.returned);
+    CHECK(stats.failures == 1);
+    state.reject = EIO;
+    CHECK(f.post() == EIO && f.bad == &f.send);
+    auto* retired = state.calls.back().jetty;
+    CHECK(f.d->sendPoolStats().retired == 1);
+    CHECK(!f.post() && state.calls.back().jetty != retired);
+    state.finish(8);
+    CHECK(f.poll() == 1);
+    f.send.flag.bs.comp_order = 1;
+    CHECK(!f.post() && state.calls.back().jetty->jetty_id.id == anchor);
+    state.finish(9);
+    CHECK(f.poll() == 1);
+    f.send.flag.bs.comp_order = 0;
+    f.send.flag.bs.place_order = 1;
+    CHECK(!f.post() && state.calls.back().jetty->jetty_id.id == anchor);
+    state.finish(10);
+    CHECK(f.poll() == 1);
+    f.send.flag.bs.place_order = 0;
+    f.send.opcode = URMA_OPC_SEND;
+    CHECK(!f.post() && state.calls.back().jetty->jetty_id.id == anchor);
+    state.finish(11);
+    CHECK(f.poll() == 1);
+}
+
 void testYltFifo() {
     Fixture f;
     f.send.send.src = {};
@@ -2398,6 +2480,7 @@ int main() {
     testNativeMemberFence();
     testProbeCloseRequiresProof();
     testRollback();
+    testSoftwareOrderedMessages();
     testYltFifo();
     testCapsuleAndReceive();
     testFailoverRanking();
