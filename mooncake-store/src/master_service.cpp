@@ -627,6 +627,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
           (!enable_oplog_ ||
            config.weight_management_oplog_capability_confirmed)),
       oplog_batch_max_entries_(config.oplog_batch_max_entries),
+      oplog_max_pending_entries_(config.oplog_max_pending_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
@@ -2882,11 +2883,8 @@ MasterService::InterMasterPutStart(const UUID& client_id,
                                    const std::string& tenant_id,
                                    uint64_t slice_length,
                                    const ReplicateConfig& config) {
-    const TenantId tenant(tenant_id);
-    // peer 互信：调用方已按 slot 归属解析本机为 owner，直接执行完整本地
-    // PutStart（分配 + 写元数据 + keepalive）。本机 OwnsPartition==true，不会再
-    // 二次转发（转发链止于第一跳，避免视图不一致时的循环转发）。
-    return PutStart(client_id, key, tenant, slice_length, config);
+    return PutStartImpl(client_id, key, TenantId(tenant_id), slice_length,
+                        config, /*allow_forward=*/false);
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -2895,11 +2893,8 @@ MasterService::InterMasterUpsertStart(const UUID& client_id,
                                       const std::string& tenant_id,
                                       uint64_t slice_length,
                                       const ReplicateConfig& config) {
-    const TenantId tenant(tenant_id);
-    // Upsert 转发：本机为 slot owner，执行完整本地 UpsertStart 以保留
-    // "已存在则覆盖（preemption）"语义；由 PutStart 转发走 PutStart 会丢失
-    // 该覆盖语义。peer 互信，不二次转发。
-    return UpsertStart(client_id, key, tenant, slice_length, config);
+    return UpsertStartImpl(client_id, key, TenantId(tenant_id), slice_length,
+                           config, /*allow_forward=*/false);
 }
 
 tl::expected<std::vector<Replica>, ErrorCode>
@@ -3535,11 +3530,22 @@ bool MasterService::DriveReshardIntent(const cvm::ReshardIntent& intent) {
     }
 
     // 阶段3：段级拉快照 + 安装。
+    const auto import_start = std::chrono::steady_clock::now();
     err = ImportPartitionRangeFrom(intent.source_primary_id, partition_id,
                                    first_partition_id, last_partition_id);
+    const auto import_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - import_start).count();
     if (err != ErrorCode::OK) {
+        LOG_EVERY_N(WARNING, 60)
+            << "event=partition_receiver_import_failed partition_id="
+            << partition_id << " epoch=" << assign.epoch
+            << " receiver=" << master_id_
+            << " import_ms=" << import_ms << " error=" << err;
         return false;
     }
+    LOG(INFO) << "event=partition_receiver_imported partition_id=" << partition_id
+              << " epoch=" << assign.epoch << " receiver=" << master_id_
+              << " import_ms=" << import_ms;
     MarkPartitionsReady(units);
 
     // 阶段4：段级 ack（源清段内元数据 + staged 导出）。源尚未观察到归属切走
@@ -4619,6 +4625,9 @@ ErrorCode MasterService::CheckPartitionServiceability(
                 AssignmentIdFor(routing_partition), assignment) ||
             assignment.primary_id != master_id_) {
             return ErrorCode::PARTITION_NOT_OWNED;
+        }
+        if (IsPartitionOpLogQuarantined(assignment.partition_id, assignment.epoch)) {
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         }
         if (assignment.state ==
                 static_cast<int32_t>(cvm::PartitionState::kMigrating) &&
@@ -9941,7 +9950,7 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
 auto MasterService::RouteWriteStartToPartitionOwner(
     const char* action, bool upsert, const UUID& client_id,
     const ObjectIdentity& object_id, uint64_t slice_length,
-    const ReplicateConfig& config)
+    const ReplicateConfig& config, bool allow_forward)
     -> std::optional<
         tl::expected<std::vector<Replica::Descriptor>, ErrorCode>> {
     const uint16_t routing_partition =
@@ -9952,7 +9961,7 @@ auto MasterService::RouteWriteStartToPartitionOwner(
     if (svc == ErrorCode::OK) {
         return std::nullopt;
     }
-    if (svc == ErrorCode::PARTITION_NOT_OWNED) {
+    if (allow_forward && svc == ErrorCode::PARTITION_NOT_OWNED) {
 #ifdef STORE_USE_ETCD
         auto owner = ResolvePartitionOwnerMasterId(routing_partition);
         if (owner && !owner->empty() && *owner != master_id_ &&
@@ -9988,6 +9997,15 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    return PutStartImpl(client_id, key, tenant_id, slice_length,
+                         config, /*allow_forward=*/true);
+}
+
+auto MasterService::PutStartImpl(const UUID& client_id, const std::string& key,
+                             const TenantId& tenant_id,
+                             const uint64_t slice_length,
+                             const ReplicateConfig& config, bool allow_forward)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
@@ -9996,7 +10014,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     }
     if (auto routed = RouteWriteStartToPartitionOwner(
             "PutStart", /*upsert=*/false, client_id, object_id, slice_length,
-            config)) {
+            config, allow_forward)) {
         return std::move(*routed);
     }
     std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
@@ -10638,12 +10656,9 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
         }
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
+        metadata.VisitReplicas(target_pred, [&removed_ids](const Replica& r) {
             removed_ids.push_back(r.id());
-            r.mark_removed();
         });
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
 
         tl::expected<OpLogEntry, ErrorCode> persist_result;
         if (remaining.empty()) {
@@ -10670,6 +10685,10 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.VisitReplicas(target_pred,
+                               [](Replica& r) { r.mark_removed(); });
+        metadata.ClearPendingSoftPinIfNoViableReplica();
+        metadata.ClearSessionTagIfNoViableReplica();
         return {};
     }
 
@@ -10761,6 +10780,15 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    return UpsertStartImpl(client_id, key, tenant_id, slice_length,
+                         config, /*allow_forward=*/true);
+}
+
+auto MasterService::UpsertStartImpl(const UUID& client_id, const std::string& key,
+                                const TenantId& tenant_id,
+                                const uint64_t slice_length,
+                                const ReplicateConfig& config, bool allow_forward)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "upsert_start");
@@ -10769,7 +10797,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     }
     if (auto routed = RouteWriteStartToPartitionOwner(
             "UpsertStart", /*upsert=*/true, client_id, object_id, slice_length,
-            config)) {
+            config, allow_forward)) {
         return std::move(*routed);
     }
     std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
@@ -11405,9 +11433,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             return tl::make_unexpected(reservation.error());
         }
         std::vector<ReplicaID> removed_ids;
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& replica) {
+        metadata.VisitReplicas(target_pred, [&removed_ids](const Replica& replica) {
             removed_ids.push_back(replica.id());
-            replica.mark_removed();
         });
 
         tl::expected<OpLogEntry, ErrorCode> persist_result;
@@ -11435,6 +11462,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.VisitReplicas(target_pred,
+                               [](Replica& replica) { replica.mark_removed(); });
         return true;
     }
 
@@ -12223,7 +12252,6 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
         }
-        source->mark_removed();
         persist_result = AppendReservedOpLogWithDurableFinalize(
             std::move(reservation.value()), OpType::PUT_END,
             metadata.tenant_id.value(), key,
@@ -12235,9 +12263,10 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        source->mark_removed();
     }
 
-    // Persist OK — apply local commit.
+    // The log accepted the move. Apply the local commit while holding the key.
     source->dec_refcnt();
     if (has_target) {
         auto replica = metadata.GetReplicaByID(target_id);
@@ -16199,6 +16228,11 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
     }
     const ObjectIdentity object_id{std::move(normalized_tenant_result.value()),
                                    key};
+    if (const auto route = CheckPartitionWritable(
+            KeyRoutingPartition(object_id.tenant_id, object_id.user_key));
+        route != ErrorCode::OK) {
+        return tl::make_unexpected(route);
+    }
     if (targets.empty()) {
         LOG(ERROR) << "key=" << key << ", error=empty_targets";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -16314,6 +16348,11 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTask(
     }
     const ObjectIdentity object_id{std::move(normalized_tenant_result.value()),
                                    key};
+    if (const auto route = CheckPartitionWritable(
+            KeyRoutingPartition(object_id.tenant_id, object_id.user_key));
+        route != ErrorCode::OK) {
+        return tl::make_unexpected(route);
+    }
     if (source == target) {
         LOG(ERROR) << "key=" << key << ", source_segment=" << source
                    << ", target_segment=" << target
@@ -17720,6 +17759,7 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
     std::unique_ptr<OpLogBatchStorage> storage;
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = oplog_batch_max_entries_;
+    writer_config.max_pending_entries = oplog_max_pending_entries_;
     OrderedOpLogWriter::WriteBatchFn write_batch;
     if (submaster_ha_) {
         // The ordered queue preserves service callbacks and multi-key group
@@ -17734,6 +17774,25 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
         };
         writer_config.find_rejected_entries = [this](const OpLogBatchRecord& batch) {
             return FindRejectedOpLogEntries(batch);
+        };
+        writer_config.on_rejected = [this](const OpLogEntry& entry, ErrorCode error) {
+            if (entry.op_type != OpType::VSEGMENT_STATE ||
+                entry.cvm_partition_id == UINT32_MAX ||
+                entry.cvm_owner_epoch == 0) {
+                return;
+            }
+            {
+                std::lock_guard lock(partition_oplog_quarantine_mutex_);
+                auto& epoch = partition_oplog_quarantine_[entry.cvm_partition_id];
+                if (epoch >= entry.cvm_owner_epoch) return;
+                epoch = entry.cvm_owner_epoch;
+            }
+            LOG(ERROR) << "event=vsegment_oplog_dependency_quarantined"
+                       << " namespace=" << cluster_id_
+                       << " partition_id=" << entry.cvm_partition_id
+                       << " epoch=" << entry.cvm_owner_epoch
+                       << " sequence=" << entry.sequence_id
+                       << " error=" << error;
         };
         write_batch = [this, backend](const OpLogBatchRecord& batch,
                                       const DurablePrefix&) {
