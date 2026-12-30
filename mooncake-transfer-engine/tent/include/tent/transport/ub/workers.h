@@ -175,6 +175,7 @@ class UbWorkers final {
         int priority{PRIO_HIGH};
         SegmentID target_id{LOCAL_SEGMENT_ID};
         Request::OpCode opcode{Request::READ};
+        size_t avoid_lane{SIZE_MAX};
     };
     struct Route;
     struct Inflight;
@@ -216,7 +217,7 @@ class UbWorkers final {
     void releaseInflight(const std::shared_ptr<Inflight>& inflight);
     void resolveInflight(const std::shared_ptr<Inflight>& inflight,
                          TransferStatusEnum outcome, size_t bytes,
-                         bool retryable);
+                         bool retryable, size_t timeout_lane = SIZE_MAX);
     void recordTimeoutOnce(const std::shared_ptr<Inflight>& inflight,
                            uint64_t now_ns);
     void rememberEndpointDrain(const std::shared_ptr<UbEndpoint>& endpoint);
@@ -286,6 +287,8 @@ class UbWorkers final {
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::array<std::deque<PendingSlice>, PRIO_LOW + 1> queues_;
+    std::deque<PendingSlice> deferred_;
+    uint64_t reflow_after_ns_{0};
     // Lock-free mirror of the total queue length, maintained under
     // queue_mutex_. Only the idle posting spinner reads it, as a hint; the
     // queues themselves stay authoritative and are rechecked under the lock.

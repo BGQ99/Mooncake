@@ -2112,10 +2112,18 @@ std::optional<TransferFuture> TransferSubmitter::submit(
                 case TransferStrategy::LOCAL_MEMCPY:
                     future = submitMemcpyOperation(handle, slices, op_code);
                     break;
-                case TransferStrategy::TRANSFER_ENGINE:
-                    future = submitTransferEngineOperation(handle, slices,
-                                                           op_code, 0, intent);
+                case TransferStrategy::TRANSFER_ENGINE: {
+                    // The writer must keep the payload immutable and the
+                    // destination exclusively reserved up to completion.
+                    // Default to replay only for direct, whole-replica
+                    // writes that are still in PROCESSING.
+                    static const bool replay =
+                        ParseBoolEnv("MC_STORE_UB_RETRY_TIMEOUT_WRITE", true);
+                    future = submitTransferEngineOperation(
+                        handle, slices, op_code, 0, intent,
+                        replay && replica.status == ReplicaStatus::PROCESSING);
                     break;
+                }
                 default:
                     LOG(ERROR) << "Unknown transfer strategy: " << strategy;
                     return std::nullopt;
@@ -2928,7 +2936,8 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
 std::optional<TransferFuture> TransferSubmitter::submitTransfer(
     std::vector<TransferRequest>& requests, TransferIntent intent,
     int64_t open_segment_us, int64_t prepare_requests_us,
-    std::chrono::steady_clock::time_point path_start) {
+    std::chrono::steady_clock::time_point path_start,
+    [[maybe_unused]] bool idempotent_write) {
     const auto submit_start = TransferTraceMinBytes() > 0
                                   ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
@@ -3001,6 +3010,8 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             tr.transport_hint =
                 mooncake::tent::c_to_transport_hint(r.transport_hint);
             tr.intent_type = *tent_intent;
+            tr.idempotent_write =
+                idempotent_write && tr.opcode == tent::Request::WRITE;
             tent_reqs.push_back(tr);
         }
         end_phase(&TransferEngineTrace::build_requests_us);
@@ -3050,7 +3061,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
 std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code, uint64_t src_offset,
-    TransferIntent intent) {
+    TransferIntent intent, bool idempotent_write) {
     if (handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Transport endpoint is empty for handle with address "
                    << handle.buffer_address_;
@@ -3111,7 +3122,7 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
                          open_segment_us
                    : 0;
     return submitTransfer(requests, intent, open_segment_us,
-                          prepare_requests_us, open_start);
+                          prepare_requests_us, open_start, idempotent_write);
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
