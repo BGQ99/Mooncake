@@ -179,8 +179,10 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
         options.refill_interval.count() < 0)
         return {};
     auto impl = std::make_unique<Impl>();
-    if (options.collect_send_stats && options.software_ordered_send_imm)
+    if (options.collect_send_stats && options.software_ordered_send_imm) {
         impl->send_stats.by_slot.resize(options.send_jettys_per_rail + 1);
+        impl->send_stats.jetty_ids.resize(options.send_jettys_per_rail + 1);
+    }
     impl->options = std::move(options);
     if (impl->options.param_error_invalidate_threshold)
         impl->param_errors =
@@ -219,6 +221,11 @@ std::unique_ptr<Device> Device::create(std::vector<Rail> rails, Options options,
              !lane.probes.front()->init(lane.rail, impl->options))) {
             return fail();
         }
+    }
+    if (!impl->send_stats.jetty_ids.empty()) {
+        const auto& slots = impl->lanes.front().slots;
+        for (size_t i = 0; i < slots.size(); ++i)
+            impl->send_stats.jetty_ids[i] = slots[i].jetty->jetty_id.id;
     }
     const auto initial = impl->selectPath(false);
     if (!initial) {

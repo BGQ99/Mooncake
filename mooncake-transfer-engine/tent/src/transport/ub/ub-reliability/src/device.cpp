@@ -242,6 +242,9 @@ void Device::Impl::releaseUnused(Lease lease) {
     }
     if (!p->receive) {
         auto& member = lane.slots[p->slot];
+        if (options.collect_send_stats && p->token && !p->result &&
+            p->tx.opcode == URMA_OPC_SEND_IMM)
+            --send_stats.inflight;
         if (options.collect_send_stats && p->slot &&
             p->tx.opcode == URMA_OPC_SEND_IMM) {
             ++send_stats.returned;
@@ -296,12 +299,29 @@ PostAcceptance Device::Impl::post(AttemptToken token, const Candidate&,
             urma_post_jetty_send_wr(lane.slots[p->slot].jetty, &p->tx, &bad);
         rejected = bad == &p->tx;
     }
+    // Count at the physical provider boundary. The logical submit can also
+    // succeed for unknown acceptance and is not evidence of a successful post.
+    if (options.collect_send_stats && !p->receive &&
+        p->tx.opcode == URMA_OPC_SEND_IMM) {
+        if (p->result) {
+            ++send_stats.failures;
+            if (!rejected) ++send_stats.ambiguous;
+        } else {
+            ++send_stats.reliable;
+            ++send_stats.inflight;
+            send_stats.peak = std::max(send_stats.peak, send_stats.inflight);
+            if (p->slot) {
+                ++send_stats.submitted;
+                ++send_stats.by_slot[p->slot];
+                send_stats.jetty_ids[p->slot] =
+                    lane.slots[p->slot].jetty->jetty_id.id;
+            }
+        }
+    }
     if (!p->result) return PostAcceptance::kAccepted;
-    if (options.collect_send_stats && p->slot &&
-        p->tx.opcode == URMA_OPC_SEND_IMM)
-        ++send_stats.failures;
-    diag::fault(options, lane, *p, rejected ? "post_rejected" : "post_unknown",
-                p->result);
+    if (!options.diagnostic_id || !rejected || p->result != EAGAIN)
+        diag::fault(options, lane, *p, rejected ? "post_rejected" : "post_unknown",
+                    p->result);
     if (rejected && p->slot) {
         // A bad-WR pointer can contradict an inline CQE. Before permitting
         // replay, process the shared JFC while this token is still registered
@@ -523,7 +543,8 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
         if (auto settlement = engine.progress(result.token, true)) {
             if (pending.erase(result.token)) queue.pop_back();
             // A synchronously rejected WR never reaches settle().
-            if (routed && !pooled_send && p->token && p->result != EAGAIN) {
+            if ((routed || (!rx && tx->opcode == URMA_OPC_SEND_IMM)) &&
+                p->token && p->result != EAGAIN) {
                 if (auto& stats = target->edges[route]->traffic)
                     ++stats->window.errors;
             }
@@ -537,11 +558,6 @@ int Device::Impl::submit(const urma_jfs_wr_t* tx, const urma_jfr_wr_t* rx,
             // other rail once; never reuse an errored member.
             rejected.push_back(index);
             continue;
-        }
-        if (pooled_send && options.collect_send_stats) {
-            ++send_stats.submitted;
-            ++send_stats.by_slot[p->slot];
-            send_stats.peak = std::max(send_stats.peak, routed_pending);
         }
         if (routed && !pooled_send) {
             rotation = (route + 1) % target->edges.size();
@@ -729,13 +745,19 @@ void Device::Impl::settle(AttemptToken token) {
             }
         }
     }
-    if (p.routed && p.tx.opcode != URMA_OPC_SEND_IMM) {
+    const bool message = !p.receive && p.tx.opcode == URMA_OPC_SEND_IMM;
+    if (p.routed || (message && options.path_stats_log)) {
         if (auto& stats = p.target->edges[p.route]->traffic) {
             auto& w = stats->window;
             if (!p.unknown && settlement->execution == Execution::kSucceeded) {
                 ++w.completed_wrs;
-                (p.tx.opcode == URMA_OPC_READ ? w.read_bytes : w.write_bytes) +=
-                    p.bytes;
+                if (message) {
+                    ++w.send_imm_wrs;
+                    w.send_imm_bytes += p.bytes;
+                } else {
+                    (p.tx.opcode == URMA_OPC_READ ? w.read_bytes : w.write_bytes) +=
+                        p.bytes;
+                }
             } else {
                 ++w.errors;
             }
@@ -806,6 +828,12 @@ void Device::Impl::trackPath(const Lane& lane, Edge& edge) {
     }
 }
 
+void Device::reportPathStats() {
+    std::unique_lock guard(impl_->lock);
+    if (impl_->options.path_stats_log && !impl_->stopping)
+        impl_->reportPaths(guard, false);
+}
+
 void Device::Impl::reportPaths(std::unique_lock<std::mutex>& guard,
                                bool final) {
     const auto now = Clock::now();
@@ -820,6 +848,18 @@ void Device::Impl::reportPaths(std::unique_lock<std::mutex>& guard,
         return;
     }
     stats_since = now;
+    // Routed sends already contribute via edge->wrs. Count fixed SEND_IMM
+    // separately at sample time without changing one-sided routing pressure.
+    if (options.diagnostic_id && !options.pool_enabled) {
+        for (const auto& p : sends) {
+            if (p->done || p->routed || p->tx.opcode != URMA_OPC_SEND_IMM)
+                continue;
+            if (auto& path = p->target->edges[p->route]->traffic) {
+                ++path->window.inflight_wrs;
+                path->window.inflight_bytes += p->bytes;
+            }
+        }
+    }
     for (const auto& lane : lanes) {
         for (const auto& edge : lane.edges) {
             if (!edge->traffic) continue;

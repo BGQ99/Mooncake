@@ -54,6 +54,7 @@ void log(const Options& options, const Rail& rail, const char* event,
              << " rail=" << rail.id << " device_group=" << rail.device_group
              << " eid_index=" << rail.context->eid_index
              << " local_eid=" << Eid{rail.context->eid};
+        if (options.diagnostic_id) line << " socket=" << options.diagnostic_id;
         (line << ... << args);
         options.fault_log(line.str().c_str());
     } catch (...) {
@@ -66,7 +67,7 @@ inline void pathStats(const Options& options, const PathTraffic& path,
                       bool final) noexcept {
     try {
         const auto& w = path.window;
-        const auto bytes = w.read_bytes + w.write_bytes;
+        const auto bytes = w.read_bytes + w.write_bytes + w.send_imm_bytes;
         std::ostringstream line;
         line << "ub_rm_path_stats end_ns="
              << std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -86,6 +87,10 @@ inline void pathStats(const Options& options, const PathTraffic& path,
              << " inflight_wrs=" << w.inflight_wrs
              << " retry_count=" << w.retries << " error_count=" << w.errors
              << " isolated=" << w.isolated << " eligible=" << w.eligible;
+        if (options.diagnostic_id || w.send_imm_wrs)
+            line << " send_imm_wrs=" << w.send_imm_wrs
+                 << " send_imm_bytes=" << w.send_imm_bytes;
+        if (options.diagnostic_id) line << " socket=" << options.diagnostic_id;
         options.path_stats_log(line.str().c_str());
     } catch (...) {
         // Diagnostics must not disrupt maintenance or shutdown.
@@ -115,7 +120,9 @@ inline void pool(const Options& options, const Lane& lane) {
 
 inline void fault(const Options& options, Lane& lane, const Pending& p,
                   const char* source, int code) {
-    if (!options.fault_log || !p.routed) return;
+    if (!options.fault_log) return;
+    if (!p.routed && (!options.diagnostic_id || p.receive ||
+                      p.tx.opcode != URMA_OPC_SEND_IMM)) return;
     ++lane.stats.faults;
     const auto* jetty = lane.slots[p.slot].jetty;
     log(options, lane.rail, "ub_rm_fault", Remote{*p.target->edges[p.route]},

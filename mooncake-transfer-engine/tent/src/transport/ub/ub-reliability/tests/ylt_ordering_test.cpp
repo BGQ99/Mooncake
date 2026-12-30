@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fake_urma.h"
 #include <thread>
+#include <unistd.h>
 #include <ylt/coro_io/urma/urma_socket.hpp>
 #include <ylt/coro_io/urma/urma_rpc_env.hpp>
 
 using namespace std::chrono_literals;
 static void verify(bool value, const char* expr, int line) {
     if (value) return;
-    std::fprintf(stderr, "line %d: %s\n", line, expr);
+    std::fprintf(stdout, "line %d: %s\n", line, expr);
+    std::fflush(stdout);
     std::abort();
 }
 #define VERIFY(x) verify((x), #x, __LINE__)
@@ -26,7 +28,7 @@ void urma_ack_jfc(urma_jfc_t**, uint32_t*, uint32_t) { std::abort(); }
 }
 
 enum class Case { Pooled, Fixed, Unknown, Fenced, PollFailure, Deadline };
-static void exercise(Case test) {
+static size_t exercise(Case test, bool collect = true) {
     auto& hw = fake::state;
     hw = {};
     asio::io_context io;
@@ -40,7 +42,7 @@ static void exercise(Case test) {
     s->buffer_pool_ = pool;
     s->configure_ordering(2, 8, 1000ms);
     s->backend_ = std::make_unique<coro_io::detail::urma_reliable_backend>(
-        test != Case::Fixed, 3, true);
+        test != Case::Fixed, 3, collect, s->socket_id_);
     s->set_send_capacity(6);
     urma_jfr_cfg_t rx{};
     urma_jetty_cfg_t tx{};
@@ -56,6 +58,9 @@ static void exercise(Case test) {
     VERIFY(!s->fill_recv_queue());
     VERIFY(hw.calls.size() == 4);
     VERIFY(s->backend_->bind(remote, {}));
+    s->local_jetty_id_ = remote.jetty_id.id;
+    s->connected(collect, remote.jetty_id.id);
+    const auto id = s->socket_id_;
     size_t first_pending = 0;
     int completed = 0;
     if (test == Case::PollFailure) {
@@ -112,11 +117,17 @@ static void exercise(Case test) {
         VERIFY(s->wire_send_order_.current() == 0);
         VERIFY(!s->poll_completion().first);
         VERIFY(hw.calls.size() == 8);
-        VERIFY(s->backend_->stats().peak == 3);
+        auto snapshot = s->backend_->stats();
+        VERIFY(snapshot.peak == 3 && snapshot.inflight == 3);
+        VERIFY(snapshot.submitted == 3 && snapshot.reliable == 3);
+        VERIFY(snapshot.failures == 1 && snapshot.ambiguous == 0);
+        VERIFY(s->stats_->native == 0 && s->stats_->reliable == 3);
         for (int i = 0; i < 3; ++i) {
             auto& c = hw.calls.at(5 + i);
             VERIFY(c.tx.opcode == URMA_OPC_SEND_IMM && c.tx.send.imm_data == unsigned(i));
             VERIFY(c.tx.tjetty == hw.calls[5].tx.tjetty);
+            VERIFY(snapshot.jetty_ids.at(i + 1) == c.jetty->jetty_id.id);
+            VERIFY(snapshot.by_slot.at(i + 1) == 1);
             VERIFY(c.jetty != hw.calls[5 + (i + 1) % 3].jetty);
         }
         for (int i = 0; i < 3; ++i) {
@@ -146,9 +157,13 @@ static void exercise(Case test) {
             });
             VERIFY(value == expected);
         }
+        VERIFY(s->backend_->stats().inflight == 0);
+        VERIFY(s->stats_->reordered == 2 && s->stats_->reorder_peak == 2);
         first_pending = 3;
     }
+    if (test == Case::Pooled) io.run_for(1100ms);
     s->close();
+    io.restart();
     for (size_t i = first_pending; i < hw.calls.size(); ++i)
         if (hw.calls[i].receive) hw.finish(i, 0, URMA_CR_WR_FLUSH_ERR);
     io.run_for(50ms);
@@ -158,6 +173,7 @@ static void exercise(Case test) {
     VERIFY(pool->outstanding_buffer_count() == 0);
     pool.reset();
     VERIFY(hw.live == 0);
+    return id;
 }
 
 int main() {
@@ -177,7 +193,43 @@ int main() {
             VERIFY(false);
         } catch (const std::invalid_argument&) {}
     }
-    for (auto test : {Case::Pooled, Case::Fixed, Case::Unknown,
+    // Exercise the executor timer, final drain and diagnostics through stderr.
+    VERIFY(setenv("MC_UB_RM_PATH_STATS", "1", 1) == 0);
+    VERIFY(setenv("MC_UB_RM_FAULT_DIAG", "1", 1) == 0);
+    auto* file = std::tmpfile();
+    VERIFY(file);
+    int saved = dup(STDERR_FILENO);
+    VERIFY(saved >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0);
+    auto pooled = exercise(Case::Pooled);
+    for (auto test : {Case::Fixed, Case::Unknown,
                       Case::Deadline, Case::PollFailure, Case::Fenced, Case::Pooled})
         exercise(test);
+    auto path_only = exercise(Case::Fixed, false);
+    std::fflush(stderr);
+    VERIFY(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    std::rewind(file);
+    std::string log;
+    char line[2048];
+    while (std::fgets(line, sizeof(line), file)) log += line;
+    std::fclose(file);
+    std::fputs(log.c_str(), stderr);
+    VERIFY(log.find("UB SEND_IMM socket=" + std::to_string(path_only) + " ") ==
+           std::string::npos);
+    VERIFY(log.find("send_imm_wrs=1 send_imm_bytes=1 socket=" +
+                    std::to_string(path_only)) != std::string::npos);
+    for (const char* field : {"Reliable Device Pooled", "Reliable Device Fixed",
+                              "phase=periodic", "phase=final", "ub_rm_fault",
+                              "ub_rm_path_stats", "send_imm_wrs=3 send_imm_bytes=17",
+                              "physical_ok=1 submitted=0", "unknown=1",
+                              "ub_rm_probe", "event=skipped reason=disabled"})
+        VERIFY(log.find(field) != std::string::npos);
+    for (const char* phase : {"periodic", "final"}) {
+        auto pos = log.find("UB SEND_IMM socket=" + std::to_string(pooled) +
+                            " phase=" + phase);
+        VERIFY(pos != std::string::npos);
+        auto row = log.substr(pos, log.find('\n', pos) - pos);
+        VERIFY(row.find("physical_ok=3 submitted=3 inflight=0 peak=3") !=
+               std::string::npos);
+    }
 }

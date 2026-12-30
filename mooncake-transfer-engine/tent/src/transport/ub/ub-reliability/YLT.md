@@ -67,7 +67,7 @@ cannot distinguish that value from an explicit opt-out. To restore the
 new default without clearing other settings, run
 `cmake -S . -B build -U MOONCAKE_YLT_UB_RELIABILITY -DYLT_ENABLE_URMA=ON`.
 
-Expected YLT revision is a882224854cf19b6e491001317bcc367553ca9a7.
+Expected YLT revision is 4aa01b01a8b45774af5d37a9b53390539528084c.
 Use normal gitlink checkout, never submodule update --remote.
 For TENT regression add -DUSE_TENT=ON in a separate build. The fake test
 drives socket state and Device, copies captured SGE bytes into RX in order
@@ -102,11 +102,36 @@ DEVICE, EID_INDEX, TP_TYPE, PRIORITY and existing CPU and polling settings.
 - {name: MC_YLT_URMA_POOL_STATS, value: "1"}
 ```
 
-Member count defaults to four in addition to the anchor. Stats default off.
-Collect per-socket stderr on a clean close. Look for submitted > 0, peak > 1
-and at least two slots with posts > 0 on the same connection. Compare leases,
-returned, pressure, retired, post_errors and RX reordered, peak and timeouts.
-A failed post includes injected EAGAIN. Repeat timing runs with stats off.
+Member count defaults to four in addition to the anchor. The three diagnostic
+flags below default off. Set them on both ends before starting the processes.
+Use stderr from a single process and correlate by socket ID within that process.
+The connected line is emitted after peer import and handshake, even when
+statistics are disabled. It identifies Native URMA, Reliable Device Fixed or
+Reliable Device Pooled. An idle connection can close with zero posts.
+
+* MC_YLT_URMA_POOL_STATS=1 enables cumulative periodic snapshots on the socket
+  executor (one second) and final snapshots. UB socket_stats counts successful
+  native posts and logical reliable admissions, including unresolved acceptance.
+  pending includes queued work. UB SEND_IMM counts provider success (physical_ok),
+  pooled success (submitted), active successful posts (inflight), peak, pressure,
+  leases, returned leases, retired members and post_errors. Unknown acceptance
+  is a subset of errors. Socket final is taken at close entry and Device final
+  after drain. Quarantine is explicitly labeled when drain is unproven.
+* MC_UB_RM_PATH_STATS=1 enables independent ub_rm_path_stats interval rows for
+  fixed and pooled reliable sends. Group by socket, rail, local_eid and remote_eid.
+  Only settled successful sends contribute to send_imm_wrs and send_imm_bytes.
+  These are local completions, not proof of RPC execution.
+* MC_UB_RM_FAULT_DIAG=1 enables Device fault and retirement events. There is
+  no YLT probe area or active probe exchange. ub_rm_probe with event=skipped
+  reason=disabled is diagnostic evidence of a skipped probe.
+
+For D, look for increasing reliable and submitted counts on the same socket.
+Require at least two distinct jetty IDs with posts greater than zero and peak
+above one to demonstrate concurrent pooled use. Sequential traffic can reuse
+one member. Never sum cumulative samples. Compare native and reliable counts
+with the connected line before interpreting zero values. No periodic line is
+expected for connections shorter than one second. Repeat performance runs
+with diagnostics disabled.
 
 Use get_buffer, protocol=ub, data_size=8MB, duration=30, target_qps=100000,
 num_clients=1, num_threads=1. Record Query, QueryRpcTotal, QueryRpcCall,

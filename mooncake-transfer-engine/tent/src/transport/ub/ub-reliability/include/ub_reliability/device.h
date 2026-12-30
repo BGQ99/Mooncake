@@ -31,10 +31,15 @@ struct Rail {
     uint32_t probe_queue_depth{};  // Optional provider-specific JFC/JFS limit.
 };
 
+// Cumulative physical SEND_IMM posts. Only provider success contributes
+// to reliable (all Jettys) and submitted (pool members). Ambiguous results
+// remain owned by the engine but are never credited as successful posts.
 struct SendPoolStats {
     uint64_t submitted{}, leases{}, returned{}, pressure{}, failures{}, retired{};
-    size_t peak{};
+    uint64_t reliable{}, ambiguous{};
+    size_t inflight{}, peak{};
     std::vector<uint64_t> by_slot;
+    std::vector<uint32_t> jetty_ids;
 };
 
 struct Options {
@@ -82,7 +87,7 @@ struct Options {
     uint32_t param_error_invalidate_threshold{};
     // Optional event sink. Called under the device lock, never re-enter.
     void (*fault_log)(const char*) noexcept {};
-    // Per-second routed READ/WRITE statistics. Called outside the device
+    // Per-second READ/WRITE and SEND_IMM statistics. Called outside the device
     // lock by background maintenance and on close. Do not re-enter.
     void (*path_stats_log)(const char*) noexcept {};
     // Dedicated single-rail RM message endpoint. Peer restores SEND_IMM
@@ -92,6 +97,8 @@ struct Options {
     // Fail a single-rail socket immediately, including a receive-only peer.
     // The owner must beginStop() and keep polling to drain outstanding WRs.
     bool fail_on_rail_fault{};
+    // Optional correlation ID for socket diagnostics, independent of CQ cookies.
+    uint64_t diagnostic_id{};
 };
 
 enum class PathState {
@@ -218,6 +225,8 @@ class Device final {
     // The owner pins the registration and its storage through close().
     urma_target_seg_t* borrowLocalSegment(urma_target_seg_t* segment);
     SendPoolStats sendPoolStats() const;
+    // Executor-driven devices can sample without starting worker threads.
+    void reportPathStats();
     void capturePathTimings(size_t limit);
     std::vector<PathTiming> takePathTimings();
 

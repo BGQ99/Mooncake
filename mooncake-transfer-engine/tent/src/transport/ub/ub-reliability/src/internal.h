@@ -72,6 +72,7 @@ struct PathTraffic {
     urma_eid_t local{}, remote{};
     struct {
         uint64_t read_bytes{}, write_bytes{}, completed_wrs{};
+        uint64_t send_imm_bytes{}, send_imm_wrs{};
         uint64_t retries{}, errors{};
         uint64_t inflight_bytes{}, inflight_wrs{};
         bool bound{}, isolated{}, eligible{};
