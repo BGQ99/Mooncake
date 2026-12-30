@@ -50,12 +50,22 @@ cd Mooncake
 git submodule status --recursive
 git -C extern/yalantinglibs rev-parse HEAD
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_UB=ON \
-  -DUSE_TENT=OFF -DWITH_TE=ON -DWITH_STORE=ON -DYLT_ENABLE_URMA=ON -DMOONCAKE_YLT_UB_RELIABILITY=ON \
+  -DUSE_TENT=OFF -DWITH_TE=ON -DWITH_STORE=ON -DYLT_ENABLE_URMA=ON \
   -DMOONCAKE_ENABLE_SPDIAG=ON -DBUILD_UNIT_TESTS=ON
 cmake --build build -j 8
 ctest --test-dir build -R ub_reliability --output-on-failure
 ctest --test-dir build -V -R ub_reliability_ylt_test
 ```
+
+With YLT_ENABLE_URMA=ON the Reliable Device provider builds by default,
+including when USE_TENT=OFF. Pass -DMOONCAKE_YLT_UB_RELIABILITY=OFF to
+build only native YLT URMA. Disabling YLT_ENABLE_URMA disables the YLT
+provider and preserves the previous choice for the next URMA build.
+
+Older build directories may still cache the previous OFF default. CMake
+cannot distinguish that value from an explicit opt-out. To restore the
+new default without clearing other settings, run
+`cmake -S . -B build -U MOONCAKE_YLT_UB_RELIABILITY -DYLT_ENABLE_URMA=ON`.
 
 Expected YLT revision is a882224854cf19b6e491001317bcc367553ca9a7.
 Use normal gitlink checkout, never submodule update --remote.
@@ -78,7 +88,7 @@ Exclude TCP fallback from results.
 | C fixed Device | 2 | 1 | 0 |
 | D pooled Device | 2 | 1 | 1 |
 
-Both enable flags default to zero. The build switch defaults to OFF.
+Both runtime enable flags default to zero, including builds with the provider.
 Apply these common environment entries to client and server, preserving
 DEVICE, EID_INDEX, TP_TYPE, PRIORITY and existing CPU and polling settings.
 

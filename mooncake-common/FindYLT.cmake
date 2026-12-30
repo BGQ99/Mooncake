@@ -24,10 +24,11 @@ option(YLT_ENABLE_URMA "Enable the yalantinglibs URMA RPC transport" OFF)
 get_filename_component(_ylt_source_dir
                        "${CMAKE_CURRENT_LIST_DIR}/../extern/yalantinglibs"
                        ABSOLUTE)
-option(MOONCAKE_YLT_UB_RELIABILITY "Build YLT's optional Reliable Device provider" OFF)
-if(MOONCAKE_YLT_UB_RELIABILITY AND NOT YLT_ENABLE_URMA)
-  message(FATAL_ERROR "MOONCAKE_YLT_UB_RELIABILITY requires YLT_ENABLE_URMA")
-endif()
+include(CMakeDependentOption)
+cmake_dependent_option(
+  MOONCAKE_YLT_UB_RELIABILITY "Build YLT's optional Reliable Device provider"
+  ON "YLT_ENABLE_URMA" OFF)
+
 if(EXISTS "${_ylt_source_dir}/CMakeLists.txt")
   message(STATUS "Using yalantinglibs submodule: ${_ylt_source_dir}")
   add_subdirectory("${_ylt_source_dir}"
