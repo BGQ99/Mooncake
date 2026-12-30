@@ -209,6 +209,10 @@ struct Request {
     // and docs/source/design/tent/deadline-scheduling.md.
     uint64_t deadline_ns = 0;
     IntentType intent_type = IntentType::INTENT_UNSPEC;
+    // Opt in only for a plain memory overwrite with immutable source and
+    // exclusive destination ownership until completion. After ACK loss or
+    // a drained send timeout, some or all bytes may already be present.
+    bool idempotent_write = false;
 };
 
 enum TransferStatusEnum {

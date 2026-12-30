@@ -175,6 +175,7 @@ class UbWorkers final {
         int priority{PRIO_HIGH};
         SegmentID target_id{LOCAL_SEGMENT_ID};
         Request::OpCode opcode{Request::READ};
+        size_t avoid_lane{SIZE_MAX};
     };
     struct Route;
     struct Inflight;
@@ -216,7 +217,7 @@ class UbWorkers final {
     void releaseInflight(const std::shared_ptr<Inflight>& inflight);
     void resolveInflight(const std::shared_ptr<Inflight>& inflight,
                          TransferStatusEnum outcome, size_t bytes,
-                         bool retryable);
+                         bool retryable, size_t timeout_lane = SIZE_MAX);
     void recordTimeoutOnce(const std::shared_ptr<Inflight>& inflight,
                            uint64_t now_ns);
     void rememberEndpointDrain(const std::shared_ptr<UbEndpoint>& endpoint);

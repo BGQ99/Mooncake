@@ -259,6 +259,9 @@ struct Completion {
     uint32_t local_jetty_id = 0;
     bool not_executed{false};
     bool execution_unknown{false};
+    // Set only for a settled RM WRITE timeout. The old attempt has
+    // relinquished its buffers, but its write may already have taken effect.
+    size_t timeout_lane{SIZE_MAX};
 };
 
 // Pure, injectable URMA boundary. It deliberately does not know about TENT

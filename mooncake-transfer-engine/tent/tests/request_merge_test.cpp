@@ -91,6 +91,11 @@ TEST(RequestMergeTest, MergesAdjacentRequestsInsideSameRegisteredBuffers) {
     EXPECT_EQ(merged.request_list[0].length, 2048u);
     EXPECT_EQ(merged.task_lookup.at(0), 0u);
     EXPECT_EQ(merged.task_lookup.at(1), 0u);
+    // A merged owner must never grant replay permission to its neighbour.
+    requests[0].idempotent_write = true;
+    EXPECT_EQ(mergeRequests(requests, boundaries, true).request_list.size(),
+              2u);
+    requests[1].idempotent_write = true;
     for (uint64_t limit : {1024, 2048}) {
         for (auto& boundary : boundaries) boundary.max_merge_bytes = limit;
         EXPECT_EQ(mergeRequests(requests, boundaries, true).request_list.size(),

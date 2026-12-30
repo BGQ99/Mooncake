@@ -46,6 +46,8 @@ class UbBlackBox : public ::testing::Test {
     std::function<Reply(const Post&, const fake::Call&)> inject;
     std::atomic<unsigned> offline{0};
     bool symmetric_edges{};
+    bool disable_write_retry{};
+    std::atomic<bool> drain_seen{false};
     std::atomic<bool> busy{true};
     std::mutex lock;
     std::vector<Post> history;
@@ -80,6 +82,8 @@ class UbBlackBox : public ::testing::Test {
         cfg->set("transports/ub/poller_count", 1);
         cfg->set("transports/ub/slice_size", slice);
         cfg->set("transports/ub/max_retries", retries);
+        if (disable_write_retry)
+            cfg->set("transports/ub/retry_timeout_write", false);
         cfg->set("transports/ub/slice_timeout_ms", timeout_ms);
         cfg->set("transports/ub/jetty_pool/enable", pool);
         cfg->set("transports/ub/probe/enabled", probe);
@@ -91,6 +95,25 @@ class UbBlackBox : public ::testing::Test {
             cfg->set("transports/ub/probe/interval_ms", 40);
             cfg->set("transports/ub/probe/timeout_ms", 35);
             cfg->set("transports/ub/probe/backoff_max_ms", 160);
+            if (fake::state.eight_rails) {
+                // Both engines share one process-wide target quota.
+                cfg->set("transports/ub/max_target_jetties_per_node", 16);
+                nlohmann::json ports = nlohmann::json::array();
+                nlohmann::json peers, adjacency;
+                for (int i = 1; i <= 8; ++i) {
+                    const auto name = "udma" + std::to_string(i);
+                    const auto eid = "0000:0000:0000:0000:0000:0000:0000:000" +
+                                     std::to_string(i + 1);
+                    ports.push_back(name);
+                    peers["remote"]["ports"].push_back(
+                        {{"id", name}, {"eid", eid}});
+                    adjacency["remote"][name] = {name};
+                }
+                cfg->set("transports/ub/probe/local_ports", ports);
+                cfg->set("transports/ub/probe/peers", peers);
+                cfg->set("transports/ub/probe/adjacency", adjacency);
+                return cfg;
+            }
             // One declared remote per port makes each simulated cut precise.
             cfg->set("transports/ub/probe/local_ports",
                      nlohmann::json::array({"udma1", "udma2"}));
@@ -299,6 +322,219 @@ TEST_F(UbBlackBox, RetryOnlyMiddleSlice) {
         ++counts[(p.src - addr()) / MiB];
     }
     EXPECT_EQ(counts, (std::vector<int>{1, 1, 2, 1, 1, 1, 1, 1}));
+}
+
+// Two physical paths time out persistently, including their probes.
+TEST_F(UbBlackBox, IdempotentWriteSurvivesTwoOfEightFailedRails) {
+    fake::state.eight_rails = true;
+    inject = [](const Post& p, const auto&) {
+        return p.rail <= 2 ? Reply{0, URMA_CR_ACK_TIMEOUT_ERR} : Reply{};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(MiB));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, span);
+    req.idempotent_write = true;
+    const auto result = wait(submit({req}));
+    ASSERT_EQ(result.s, COMPLETED);
+    EXPECT_EQ(result.transferred_bytes, span);
+    EXPECT_TRUE(
+        std::equal(data.begin(), data.begin() + span, peers[0]->bytes.begin()));
+    std::vector<int> succeeded(8);
+    unsigned failed = 0;
+    for (const auto& p : posts()) {
+        ASSERT_EQ(p.bytes, MiB);
+        ASSERT_LT(p.src - addr(), span);
+        ASSERT_GE(p.rail, 1u);
+        ASSERT_LE(p.rail, 8u);
+        if (p.rail <= 2)
+            failed |= 1u << p.rail;
+        else
+            ++succeeded[(p.src - addr()) / MiB];
+    }
+    EXPECT_EQ(failed, (1u << 1) | (1u << 2));
+    EXPECT_EQ(succeeded, std::vector<int>(8, 1));
+}
+
+TEST_F(UbBlackBox, ReplayOnlyAckTimedOutSlice) {
+    // Simulate a lost ACK after the bytes reached the destination.
+    inject = [this, failed = false](const Post& p, const auto&) mutable {
+        if (!p.probe && p.src == addr(2 * MiB) &&
+            !std::exchange(failed, true)) {
+            std::copy_n(data.data() + 2 * MiB, MiB,
+                        peers[0]->bytes.data() + 2 * MiB);
+            return Reply{0, URMA_CR_ACK_TIMEOUT_ERR};
+        }
+        return Reply{};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(MiB));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, span);
+    req.idempotent_write = true;
+    const auto result = wait(submit({req}));
+    ASSERT_EQ(result.s, COMPLETED);
+    EXPECT_EQ(result.transferred_bytes, span);
+    EXPECT_TRUE(
+        std::equal(data.begin(), data.begin() + span, peers[0]->bytes.begin()));
+    std::vector<int> counts(8);
+    for (const auto& p : posts()) {
+        ASSERT_LT(p.src - addr(), span);
+        ++counts[(p.src - addr()) / MiB];
+    }
+    EXPECT_EQ(counts, (std::vector<int>{1, 1, 2, 1, 1, 1, 1, 1}));
+}
+
+TEST_F(UbBlackBox, AckTimeoutRequiresExplicitWritePermission) {
+    inject = [](const Post& p, const auto&) {
+        return p.probe ? Reply{} : Reply{0, URMA_CR_ACK_TIMEOUT_ERR};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(256, 2));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    EXPECT_EQ(wait(submit({req})).s, TIMEOUT);
+    EXPECT_EQ(posts().size(), 1u);
+    req.idempotent_write = true;
+    EXPECT_EQ(wait(submit({req})).s, TIMEOUT);
+    EXPECT_EQ(posts().size(), 4u);
+}
+
+TEST_F(UbBlackBox, AckTimeoutRespectsDisabledWriteRetry) {
+    disable_write_retry = true;
+    inject = [](const Post& p, const auto&) {
+        return p.probe ? Reply{} : Reply{0, URMA_CR_ACK_TIMEOUT_ERR};
+    };
+    ASSERT_NO_FATAL_FAILURE(start());
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    req.idempotent_write = true;
+    EXPECT_EQ(wait(submit({req})).s, TIMEOUT);
+    EXPECT_EQ(posts().size(), 1u);
+}
+
+TEST_F(UbBlackBox, IdempotentWriteWaitsForDrainAndSwitchesRails) {
+    // The original WRITE reached memory, but its CQE never arrives.
+    inject = [lost = false](const Post& p, const auto&) mutable {
+        return Reply{0, URMA_CR_SUCCESS,
+                     !p.probe && !std::exchange(lost, true)};
+    };
+    fake::state.drain_blocked = [this] {
+        drain_seen = true;
+        return busy.load();
+    };
+    ASSERT_NO_FATAL_FAILURE(start(256, 2, 50));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    req.idempotent_write = true;
+    const auto batch = submit({req});
+    EXPECT_TRUE(until([&] { return drain_seen.load(); }));
+    // Even past another slice timeout there is no replay without a fence.
+    std::this_thread::sleep_for(65ms);
+    EXPECT_EQ(status(batch).s, PENDING);
+    EXPECT_EQ(posts().size(), 1u);
+    // A blocked drain must not take down the shared endpoint.
+    auto sibling = remote(0, 128, 64);
+    const auto other = submit({sibling});
+    EXPECT_TRUE(until([&] { return status(other).s == COMPLETED; }));
+    EXPECT_EQ(posts().size(), 2u);
+    busy = false;
+    verify(other, 0, sibling);
+    verify(batch, 0, req);
+    auto calls = posts();
+    ASSERT_EQ(calls.size(), 3u);
+    EXPECT_NE(calls[0].rail, calls[2].rail);
+    EXPECT_EQ(calls[0].src, calls[2].src);
+    EXPECT_EQ(calls[0].dst, calls[2].dst);
+    // A stale token must not complete or retry the next version.
+    std::fill_n(data.data(), 64, 0x3c);
+    fake::state.finish(calls[0].index, 64);
+    transfer(req);
+    EXPECT_EQ(posts().size(), 4u);
+}
+
+TEST_F(UbBlackBox, IdempotentWriteCancellationBeforeDrainStopsRetry) {
+    inject = [](const Post& p, const auto&) {
+        return Reply{0, URMA_CR_SUCCESS, !p.probe};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(256, 2, 80));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    req.idempotent_write = true;
+    const auto batch = submit({req});
+    ASSERT_TRUE(until([&] { return !posts().empty(); }));
+    EXPECT_TRUE(engine->cancelTransfer(batch, 0).ok());
+    EXPECT_EQ(wait(batch).s, CANCELED);
+    EXPECT_EQ(posts().size(), 1u);
+}
+
+TEST_F(UbBlackBox, IdempotentWriteMissingCompletionExhaustsBudget) {
+    inject = [](const Post& p, const auto&) {
+        return Reply{0, URMA_CR_SUCCESS, !p.probe};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(256, 2, 40));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    req.idempotent_write = true;
+    EXPECT_EQ(wait(submit({req})).s, TIMEOUT);
+    EXPECT_EQ(posts().size(), 3u);
+}
+
+TEST_F(UbBlackBox, IdempotentWriteMissingCompletionHonorsDeadline) {
+    inject = [](const Post& p, const auto&) {
+        return Reply{0, URMA_CR_SUCCESS, !p.probe};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(256, 2, 100));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, 64);
+    req.idempotent_write = true;
+    req.deadline_ns = request(0, 64, Request::WRITE, 60).deadline_ns;
+    EXPECT_EQ(wait(submit({req})).s, TIMEOUT);
+    EXPECT_EQ(posts().size(), 1u);
+}
+
+TEST_F(UbBlackBox, IdempotentWriteMixedTimeoutsOnEightRails) {
+    fake::state.eight_rails = true;
+    inject = [](const Post& p, const auto&) {
+        if (p.rail == 1 || (p.probe && p.rail == 2))
+            return Reply{0, URMA_CR_ACK_TIMEOUT_ERR};
+        // Simulate a black hole: neither a write nor a CQE.
+        return Reply{0, URMA_CR_SUCCESS, false, p.rail == 2};
+    };
+    ASSERT_NO_FATAL_FAILURE(start(MiB, 3, 80));
+    if (peers.empty()) {
+        ASSERT_NO_FATAL_FAILURE(addPeer());
+    }
+    auto req = remote(0, 0, span);
+    req.idempotent_write = true;
+    verify(submit({req}), 0, req);
+    std::vector<int> success(8);
+    unsigned failed = 0;
+    for (const auto& p : posts()) {
+        ASSERT_EQ(p.bytes, MiB);
+        ASSERT_LT(p.src - addr(), span);
+        ASSERT_GE(p.rail, 1u);
+        ASSERT_LE(p.rail, 8u);
+        if (p.rail <= 2)
+            failed |= 1u << p.rail;
+        else
+            ++success[(p.src - addr()) / MiB];
+    }
+    EXPECT_EQ(failed, (1u << 1) | (1u << 2));
+    EXPECT_EQ(success, std::vector<int>(8, 1));
 }
 
 TEST_F(UbBlackBox, RetryBudgetIsFinite) {

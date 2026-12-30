@@ -857,8 +857,9 @@ class Adapter final : public ub::UrmaAdapter {
     Status progress() {
         std::array<urma_cr_t, 32> records{};
         std::array<bool, 32> unknown{};
+        std::array<size_t, 32> timeout_lanes;
         int n = context_->device->pollJfc(records.size(), records.data(),
-                                          unknown.data());
+                                          unknown.data(), timeout_lanes.data());
         if (n < 0) return Status::RdmaError("RM poll failed");
         for (int i = 0; i < n; ++i) {
             const auto& cr = records[i];
@@ -873,7 +874,7 @@ class Adapter final : public ub::UrmaAdapter {
                     : classify(cr.status);
             j.queue->ready.push_back({category, int(cr.status), cr.user_ctx,
                                       cr.completion_len, j.id(), false,
-                                      unknown[i]});
+                                      unknown[i], timeout_lanes[i]});
             --j.pending;
             pending_.erase(it);
         }

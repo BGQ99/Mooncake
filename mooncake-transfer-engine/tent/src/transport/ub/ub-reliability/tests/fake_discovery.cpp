@@ -11,19 +11,20 @@ urma_status_t urma_init(urma_init_attr_t*) { return URMA_SUCCESS; }
 urma_status_t urma_uninit() { return URMA_SUCCESS; }
 
 urma_device_t** urma_get_device_list(int* n) {
-    static urma_device_t nic[3]{};
-    static urma_device_t* devices[] = {&nic[0], &nic[1], &nic[2]};
-    for (int i = 0; i < 3; ++i) {
+    static urma_device_t nic[9]{};
+    static urma_device_t* devices[9]{};
+    *n = fake::state.eight_rails ? 9 : 3;
+    for (int i = 0; i < *n; ++i) {
+        devices[i] = &nic[i];
         std::snprintf(nic[i].name, sizeof(nic[i].name), "%s%d",
                       i ? "udma" : "bonding", i);
         std::snprintf(nic[i].path, sizeof(nic[i].path), "/fake/%d", i);
     }
-    *n = 3;
     return devices;
 }
 void urma_free_device_list(urma_device_t**) {}
 urma_eid_info_t* urma_get_eid_list(urma_device_t* dev, uint32_t* count) {
-    static urma_eid_info_t entry[3]{};
+    static urma_eid_info_t entry[9]{};
     int id = dev->path[6] - '0';
     entry[id].eid.raw[15] = id + 1;
     entry[id].eid_index = 0;

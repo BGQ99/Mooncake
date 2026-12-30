@@ -1105,7 +1105,8 @@ class TransferSubmitter {
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, const TransferRequest::OpCode op_code,
         uint64_t src_offset = 0,
-        TransferIntent intent = TransferIntent::kUnspecified);
+        TransferIntent intent = TransferIntent::kUnspecified,
+        bool idempotent_write = false);
 
     std::optional<TransferFuture> submitMemoryReadOperation(
         const AllocatedBuffer::Descriptor& handle,
@@ -1131,7 +1132,8 @@ class TransferSubmitter {
         std::vector<TransferRequest>& requests,
         TransferIntent intent = TransferIntent::kUnspecified,
         int64_t open_segment_us = 0, int64_t prepare_requests_us = 0,
-        std::chrono::steady_clock::time_point path_start = {});
+        std::chrono::steady_clock::time_point path_start = {},
+        bool idempotent_write = false);
 };
 
 }  // namespace mooncake

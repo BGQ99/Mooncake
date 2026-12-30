@@ -197,6 +197,10 @@ class Device final {
     int postJfrWr(urma_jfr_wr_t* wr, urma_jfr_wr_t** bad_wr);
     // A fence can end ownership without proving whether a WRITE executed.
     int pollJfc(int count, urma_cr_t* records, bool* unknown = nullptr);
+    // Optional parallel output. Physical index for a settled plain WRITE
+    // with ACK loss or a drained send timeout, SIZE_MAX for other outcomes.
+    int pollJfc(int count, urma_cr_t* records, bool* unknown,
+                size_t* timeout_lanes);
 
     void capturePathTimings(size_t limit);
     std::vector<PathTiming> takePathTimings();

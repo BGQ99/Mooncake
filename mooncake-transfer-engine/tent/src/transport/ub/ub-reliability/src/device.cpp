@@ -647,6 +647,11 @@ void Device::Impl::complete(size_t index, const urma_cr_t& cr) {
     if (!length_ok && cr.status == URMA_CR_SUCCESS)
         p.cr.status = URMA_CR_LOC_LEN_ERR;
     bool success = p.cr.status == URMA_CR_SUCCESS;
+    // Never convert a late memory, argument or device error into a
+    // retryable missing completion.
+    if (p.send_expired && !success && p.cr.status != URMA_CR_WR_FLUSH_ERR &&
+        p.cr.status != URMA_CR_ACK_TIMEOUT_ERR)
+        p.send_expired = false;
     if (!success && !stopping)
         diag::fault(options, lanes[index], p, length_ok ? "cqe" : "cqe_length",
                     int(cr.status));
@@ -917,7 +922,12 @@ void Device::Impl::progress() {
             // A late CQE can release ownership, but must not turn an
             // expired one-sided operation into success. Ordered SEND keeps
             // its native completion semantics through connection drain.
-            if (p->routed) p->unknown = true;
+            if (p->routed) {
+                p->unknown = true;
+                // A posted send alone may time out here. Neither an
+                // ambiguous post nor a contradiction authorizes a replay.
+                p->send_expired = !p->result && !p->rejected;
+            }
             diag::fault(options, lanes[p->index], *p, "deadline", ETIMEDOUT);
             engine.reportFault(p->token);
             failAttempt(*p, true);
@@ -948,6 +958,11 @@ void Device::Impl::progress() {
 }
 
 int Device::pollJfc(int count, urma_cr_t* records, bool* unknown) {
+    return pollJfc(count, records, unknown, nullptr);
+}
+
+int Device::pollJfc(int count, urma_cr_t* records, bool* unknown,
+                    size_t* timeout_lanes) {
     if (count <= 0 || !records) return -EINVAL;
     auto& d = *impl_;
     std::lock_guard guard(d.lock);
@@ -957,6 +972,17 @@ int Device::pollJfc(int count, urma_cr_t* records, bool* unknown) {
     auto emit = [&](const Pending& p) {
         if (!p.notify && p.cr.status == URMA_CR_SUCCESS) return;
         if (unknown) unknown[out] = p.unknown;
+        if (timeout_lanes) {
+            // Only settled tokens are emitted. A missing CQE needs a native
+            // fence first. Preserve unknown execution even after that fence.
+            const bool ack =
+                !p.unknown && p.cr.status == URMA_CR_ACK_TIMEOUT_ERR;
+            timeout_lanes[out] = p.routed && !p.result && !p.rejected &&
+                                         p.tx.opcode == URMA_OPC_WRITE &&
+                                         (ack || p.send_expired)
+                                     ? p.index
+                                     : SIZE_MAX;
+        }
         records[out++] = p.cr;
     };
     // TENT matches independent slices by token. A missing CQE on one rail

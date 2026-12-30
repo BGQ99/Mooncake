@@ -242,6 +242,7 @@ struct Target : Mapping<urma_target_jetty_t> {
 
 struct Pending : std::enable_shared_from_this<Pending> {
     bool rejected{};
+    bool send_expired{};
     bool receive{}, via_jfr{}, notify{}, done{}, routed{}, failed{}, unknown{};
     size_t route{};
     size_t slot{};

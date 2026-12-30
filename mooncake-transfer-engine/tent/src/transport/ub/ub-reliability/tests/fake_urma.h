@@ -52,6 +52,7 @@ struct LoopbackReply {
     int reject{};
     urma_cr_status_t status{URMA_CR_SUCCESS};
     bool withhold{};
+    bool drop_before_copy{};
 };
 
 struct State {
@@ -63,6 +64,8 @@ struct State {
     }
     bool loopback{}, hold_marker{}, complete_before_reject{},
         asymmetric_limits{};
+    bool eight_rails{};
+    std::function<bool()> drain_blocked;
     uint32_t next_id{10};
     int resets{}, sq_busy{}, non_ctp{};
     std::vector<uint32_t> lengths;

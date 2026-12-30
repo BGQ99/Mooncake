@@ -1942,7 +1942,8 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         // request's policy to the whole combined transfer.
         if (last.req.priority != curr.req.priority ||
             last.req.policy_name != curr.req.policy_name ||
-            last.req.intent_type != curr.req.intent_type) {
+            last.req.intent_type != curr.req.intent_type ||
+            last.req.idempotent_write != curr.req.idempotent_write) {
             return false;
         }
         if (!last.boundary.source_key || !curr.boundary.source_key ||

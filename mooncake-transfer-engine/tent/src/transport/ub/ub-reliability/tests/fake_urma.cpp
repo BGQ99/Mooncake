@@ -96,6 +96,8 @@ int urma_modify_jfr(urma_jfr_t*, urma_jfr_attr_t* attr) {
     return 0;
 }
 int urma_flush_jetty(urma_jetty_t*, int, urma_cr_t*) {
+    std::lock_guard guard(provider_lock);
+    if (state.drain_blocked && state.drain_blocked()) return 1;
     return std::exchange(state.sq_busy, 0);
 }
 int urma_modify_jetty(urma_jetty_t* j, urma_jetty_attr_t* attr) {
@@ -270,6 +272,7 @@ int urma_post_jetty_send_wr(urma_jetty_t* q, urma_jfs_wr_t* wr,
             *bad = wr;
             return reply.reject;
         }
+        if (reply.drop_before_copy) return 0;
         if (reply.status != URMA_CR_SUCCESS) {
             state.finish(index, 0, reply.status);
             return 0;

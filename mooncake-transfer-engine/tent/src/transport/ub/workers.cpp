@@ -109,6 +109,12 @@ struct UbWorkers::Inflight {
     std::atomic<bool> timed_out{false};
     std::atomic<bool> timeout_recorded{false};
     std::atomic<bool> resources_released{false};
+
+    bool canReplayWrite(const UbParams& params) const {
+        return params.reliable_device && params.retry_timeout_write &&
+               pending.opcode == Request::WRITE &&
+               pending.task->request().idempotent_write;
+    }
 };
 
 UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
@@ -1398,6 +1404,13 @@ void UbWorkers::processPending(const PendingSlice& pending,
             }
         }
     }
+    if (pending.avoid_lane < params_.physical_names.size()) {
+        // Prefer another eligible physical lane even if a successful
+        // probe has already restored the old one. Keep single-path fallback.
+        if (work.physical_ranks.empty())
+            work.physical_ranks.resize(params_.physical_names.size(), 0);
+        work.physical_ranks[pending.avoid_lane] = UINT8_MAX;
+    }
     work.local_segment = local.segment;
     work.remote_segment = remote.segment;
     const auto remote_chip = chipForRange(
@@ -1557,11 +1570,20 @@ void UbWorkers::handleCompletion(const Completion& completion,
     if (traced) {
         inflight->pending.slice->noteResourcesReleased(steadyNowNs());
     }
+    if (completion.timeout_lane != SIZE_MAX &&
+        inflight->canReplayWrite(params_)) {
+        // The RM device has retired the failed sender and settled this
+        // token. This also handles its completion arriving via quiesce().
+        // The source and destination are still owned by this request.
+        recordTimeoutOnce(inflight, steadyNowNs());
+        if (traced) inflight->pending.slice->noteRailRecorded(steadyNowNs());
+        resolveInflight(inflight, TIMEOUT, 0, true, completion.timeout_lane);
+        return;
+    }
     if (inflight->timed_out.load(std::memory_order_acquire)) {
         // A natural or flush completion proves that this particular WR can no
-        // longer touch memory. Whichever side wins the timeout/drain race may
-        // advance the logical attempt; attempt matching makes the other call
-        // an idempotent no-op.
+        // longer touch memory. The consumer that took the token advances
+        // the logical attempt.
         const uint64_t now = steadyNowNs();
         recordTimeoutOnce(inflight, now);
         if (traced) inflight->pending.slice->noteRailRecorded(steadyNowNs());
@@ -1643,9 +1665,15 @@ void UbWorkers::scanTimeouts() {
     {
         std::lock_guard<std::mutex> lock(inflight_mutex_);
         for (const auto& [_, inflight] : inflight_) {
+            if (inflight->deadline_ns > now) continue;
+            // The RM device enforces send_timeout from the physical post
+            // and drains a failed sender independently. Quiescing the shared
+            // logical endpoint here would stall unrelated healthy writes.
+            if (!params_.physical_names.empty() &&
+                inflight->canReplayWrite(params_))
+                continue;
             bool expected = false;
-            if (inflight->deadline_ns <= now &&
-                inflight->timed_out.compare_exchange_strong(
+            if (inflight->timed_out.compare_exchange_strong(
                     expected, true, std::memory_order_acq_rel)) {
                 expired.push_back(inflight);
             }
@@ -1701,11 +1729,13 @@ void UbWorkers::scanTimeouts() {
                 erased = true;
             }
         }
+        // A racing CQE consumer owns resolution if it took the token.
+        // Do not race its provider evidence with a generic timeout.
         if (erased) {
             inflight_cv_.notify_all();
             releaseInflight(inflight);
+            resolveInflight(inflight, TIMEOUT, 0, true);
         }
-        resolveInflight(inflight, TIMEOUT, 0, true);
     }
 }
 
@@ -1775,7 +1805,7 @@ void UbWorkers::forgetEndpointDrain(
 
 void UbWorkers::resolveInflight(const std::shared_ptr<Inflight>& inflight,
                                 TransferStatusEnum outcome, size_t bytes,
-                                bool retryable) {
+                                bool retryable, size_t timeout_lane) {
     if (params_.reliable_device) {
         const auto& pending = inflight->pending;
         const auto deadline = params_.honor_request_deadline
@@ -1785,16 +1815,24 @@ void UbWorkers::resolveInflight(const std::shared_ptr<Inflight>& inflight,
             outcome = TIMEOUT;
             retryable = false;
         }
-        // Every posted write timeout has an executed or unknown outcome.
-        // Only a proven zero-acceptance rejection may use the retry switch.
-        if (outcome == TIMEOUT && pending.opcode == Request::WRITE)
-            retryable = retryable && inflight->not_executed.load() &&
-                        params_.retry_timeout_write;
+        // Never infer non-execution from a timeout. A caller may separately
+        // authorize an identical overwrite after provider settlement.
+        if (outcome == TIMEOUT && pending.opcode == Request::WRITE) {
+            retryable =
+                retryable && params_.retry_timeout_write &&
+                (inflight->not_executed.load() || timeout_lane != SIZE_MAX);
+        }
     }
     const auto resolution = inflight->pending.slice->resolveAttempt(
         inflight->attempt, outcome, bytes, retryable);
     if (resolution == UbAttemptResolution::kRetryScheduled) {
-        enqueueRetry(inflight->pending);
+        if (timeout_lane == SIZE_MAX) {
+            enqueueRetry(inflight->pending);
+        } else {
+            auto retry = inflight->pending;
+            retry.avoid_lane = timeout_lane;
+            enqueueRetry(retry);
+        }
     }
 }
 
