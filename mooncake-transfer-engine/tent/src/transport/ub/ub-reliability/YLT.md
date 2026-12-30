@@ -45,12 +45,12 @@ Use a host with UMDK headers, liburma, Store dependencies and SpDiag installed.
 Keep the deployment's existing device, CPU, IO, accelerator and TENT options.
 
 ```sh
-git clone --recurse-submodules -b feat/ylt-ub-reliability https://github.com/BGQ99/Mooncake.git
+git clone --recurse-submodules -b feat/ylt-ub-link-reliability https://github.com/BGQ99/Mooncake.git
 cd Mooncake
 git submodule status --recursive
 git -C extern/yalantinglibs rev-parse HEAD
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_UB=ON \
-  -DWITH_STORE=ON -DYLT_ENABLE_URMA=ON -DMOONCAKE_YLT_UB_RELIABILITY=ON \
+  -DUSE_TENT=OFF -DWITH_TE=ON -DWITH_STORE=ON -DYLT_ENABLE_URMA=ON -DMOONCAKE_YLT_UB_RELIABILITY=ON \
   -DMOONCAKE_ENABLE_SPDIAG=ON -DBUILD_UNIT_TESTS=ON
 cmake --build build -j 8
 ctest --test-dir build -R ub_reliability --output-on-failure
